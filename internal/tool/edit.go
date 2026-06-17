@@ -1,0 +1,69 @@
+package tool
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// EditInput 是 Edit 工具的输入参数。
+type EditInput struct {
+	Path      string `json:"path" jsonschema:"description=要编辑的文件路径,required"`
+	OldString string `json:"old_string" jsonschema:"description=要被替换的原文;必须在文件中唯一匹配,required"`
+	NewString string `json:"new_string" jsonschema:"description=替换后的新文本,required"`
+}
+
+// EditTool 对文件做精确字符串替换(要求 old_string 唯一匹配,单次替换)。
+type EditTool struct {
+	workdir string
+}
+
+// NewEdit 构造 Edit 工具。
+func NewEdit(workdir string) *EditTool {
+	return &EditTool{workdir: workdir}
+}
+
+func (*EditTool) Name() string { return "Edit" }
+
+func (*EditTool) Description() string {
+	return "对文件做精确字符串替换。old_string 必须在文件中唯一匹配(零匹配或多匹配都报错),单次替换,适合安全修改现有代码。"
+}
+
+func (*EditTool) InputSchema() json.RawMessage { return SchemaFrom(EditInput{}) }
+
+func (*EditTool) IsReadOnly(json.RawMessage) bool { return false }
+
+func (t *EditTool) Run(_ context.Context, params json.RawMessage) (Result, error) {
+	var in EditInput
+	if err := json.Unmarshal(params, &in); err != nil {
+		return ErrorResult(fmt.Sprintf("参数解析失败: %v", err)), nil
+	}
+	if in.Path == "" {
+		return ErrorResult("path 不能为空"), nil
+	}
+	if in.OldString == "" {
+		return ErrorResult("old_string 不能为空"), nil
+	}
+	path := resolvePath(t.workdir, in.Path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ErrorResult(fmt.Sprintf("无法读取文件 %q: %v", in.Path, err)), nil
+	}
+	content := string(data)
+
+	count := strings.Count(content, in.OldString)
+	if count == 0 {
+		return ErrorResult(fmt.Sprintf("old_string 在 %s 中未匹配", in.Path)), nil
+	}
+	if count > 1 {
+		return ErrorResult(fmt.Sprintf("old_string 在 %s 中匹配 %d 处,要求唯一匹配", in.Path, count)), nil
+	}
+
+	newContent := strings.Replace(content, in.OldString, in.NewString, 1)
+	if err := os.WriteFile(path, []byte(newContent), 0o644); err != nil {
+		return ErrorResult(fmt.Sprintf("无法写入文件 %q: %v", in.Path, err)), nil
+	}
+	return TextResult(fmt.Sprintf("已在 %s 中完成 1 处替换", in.Path)), nil
+}

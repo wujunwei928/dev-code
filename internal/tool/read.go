@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -47,7 +46,7 @@ func (t *ReadTool) Run(_ context.Context, params json.RawMessage) (Result, error
 	if in.Path == "" {
 		return ErrorResult("path 不能为空"), nil
 	}
-	data, err := os.ReadFile(t.resolve(in.Path))
+	data, err := os.ReadFile(resolvePath(t.workdir, in.Path))
 	if err != nil {
 		return ErrorResult(fmt.Sprintf("无法读取文件 %q: %v", in.Path, err)), nil
 	}
@@ -59,17 +58,6 @@ func (t *ReadTool) Run(_ context.Context, params json.RawMessage) (Result, error
 		fmt.Fprintf(&b, "%6d\t%s\n", i+1, lines[i])
 	}
 	return TextResult(strings.TrimRight(b.String(), "\n")), nil
-}
-
-// resolve 把相对路径解析到 workdir 下;绝对路径原样返回。
-func (t *ReadTool) resolve(p string) string {
-	if filepath.IsAbs(p) {
-		return p
-	}
-	if t.workdir == "" {
-		return p
-	}
-	return filepath.Join(t.workdir, p)
 }
 
 // splitLines 按 \n 拆分(兼容 \r\n / \r),去掉末尾因换行产生的空元素。

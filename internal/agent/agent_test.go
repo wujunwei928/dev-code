@@ -174,3 +174,47 @@ func TestRun_StreamErrorRollsBack(t *testing.T) {
 		t.Errorf("第二次成功后历史应 2 条,实际 %d", sess.Len())
 	}
 }
+
+// 行为:Read → Edit → Bash 链式调用端到端(真实文件系统)。
+// 验证多工具依次执行、历史正确累积、副作用真实生效。
+func TestRun_ChainReadEditBash(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "app.txt"), []byte("v1"), 0o644)
+
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ToolUseResponse("t1", "Read", map[string]any{"path": "app.txt"}),
+		llmtest.ToolUseResponse("t2", "Edit", map[string]any{"path": "app.txt", "old_string": "v1", "new_string": "v2"}),
+		llmtest.ToolUseResponse("t3", "Bash", map[string]any{"command": "cat app.txt"}),
+		llmtest.TextResponse("已读取、修改并验证"),
+	)
+	a := New(Config{
+		Model: model,
+		Tools: tool.NewRegistry(tool.NewRead(dir), tool.NewEdit(dir), tool.NewBash(dir)),
+	})
+
+	if err := a.Run(context.Background(), sess, "读取并修改 app.txt", nil); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	if model.Calls() != 4 {
+		t.Fatalf("应调用 4 次(3 工具+总结),实际 %d", model.Calls())
+	}
+	// Edit 真实生效:文件内容变为 v2。
+	got, _ := os.ReadFile(filepath.Join(dir, "app.txt"))
+	if string(got) != "v2" {
+		t.Errorf("Edit 后文件应为 v2,实际 %q", string(got))
+	}
+	// 链式:Bash 读到的应是 Edit 后的 v2(遍历最后一次调用历史取最后的 tool_result)。
+	recv := model.Received()
+	var lastToolResult string
+	for _, m := range recv[3].Messages {
+		for _, c := range m.Content {
+			if tr := c.OfToolResult; tr != nil && len(tr.Content) > 0 && tr.Content[0].OfText != nil {
+				lastToolResult = tr.Content[0].OfText.Text
+			}
+		}
+	}
+	if !strings.Contains(lastToolResult, "v2") {
+		t.Errorf("Bash 的 tool_result 应含 Edit 后的 v2,实际 %q", lastToolResult)
+	}
+}

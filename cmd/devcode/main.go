@@ -29,7 +29,13 @@ func main() {
 
 	model := llm.NewAnthropicClient(cfg.APIKey, cfg.BaseURL, cfg.Model, cfg.MaxTokens)
 	system := prompt.System(cfg.Workdir)
-	tools := tool.NewRegistry(tool.NewRead(cfg.Workdir))
+	tools := tool.NewRegistry(
+		tool.NewRead(cfg.Workdir),
+		tool.NewWrite(cfg.Workdir),
+		tool.NewEdit(cfg.Workdir),
+		tool.NewBash(cfg.Workdir),
+		tool.NewGrep(cfg.Workdir),
+	)
 	ag := agent.New(agent.Config{Model: model, Tools: tools, System: system})
 	sess := session.New()
 
