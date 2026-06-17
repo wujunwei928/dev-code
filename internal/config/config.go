@@ -4,7 +4,10 @@
 // 的环境变量约定),最后回落到内置默认值(GLM 智谱 BigModel 的 Claude 兼容端点)。
 package config
 
-import "os"
+import (
+	"os"
+	"strconv"
+)
 
 // 内置默认值:默认指向 GLM(智谱 BigModel)的 Claude 兼容端点。
 const (
@@ -36,7 +39,7 @@ func FromEnv() Config {
 		APIKey:         firstNonEmpty(os.Getenv("DEV_CODE_API_KEY"), os.Getenv("ANTHROPIC_API_KEY")),
 		BaseURL:        firstNonEmpty(os.Getenv("DEV_CODE_BASE_URL"), os.Getenv("ANTHROPIC_BASE_URL"), DefaultBaseURL),
 		Model:          firstNonEmpty(os.Getenv("DEV_CODE_MODEL"), os.Getenv("ANTHROPIC_MODEL"), DefaultModel),
-		MaxTokens:      DefaultMaxTokens,
+		MaxTokens:      maxTokensFromEnv(),
 		Workdir:        firstNonEmpty(os.Getenv("DEV_CODE_WORKDIR"), "."),
 		PermissionMode: firstNonEmpty(os.Getenv("DEV_CODE_PERMISSION"), DefaultPermissionMode),
 	}
@@ -50,4 +53,14 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// maxTokensFromEnv 从 DEV_CODE_MAX_TOKENS 读取正整数;缺失或非法时用默认值。
+func maxTokensFromEnv() int64 {
+	if v := os.Getenv("DEV_CODE_MAX_TOKENS"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return DefaultMaxTokens
 }

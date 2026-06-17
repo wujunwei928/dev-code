@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 行为:返回 stdout 与 exit code 0。
@@ -63,5 +64,32 @@ func TestBash_LongOutputTruncated(t *testing.T) {
 	}
 	if !strings.Contains(res.Text, "截断") {
 		t.Errorf("超长输出应截断提示,实际长度 %d", len(res.Text))
+	}
+}
+
+// 行为:parent ctx 取消时(Agent 中断的真实路径)快速返回、不阻塞、标记错误。
+// 这是 Issue 05 "中断 Turn" 的关键覆盖,堵住进程组未隔离导致的回归。
+func TestBash_ParentCtxCancelReturns(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	res, err := NewBash(t.TempDir()).Run(ctx, mustJSON(t, BashInput{Command: "sleep 30"}))
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("不应 Go error: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("ctx 取消后应快速返回(<2s),实际 %v(进程组可能未隔离)", elapsed)
+	}
+	if !res.IsError {
+		t.Errorf("被中断应 IsError,实际 %+v", res)
+	}
+	if !strings.Contains(res.Text, "中断") {
+		t.Errorf("应提示被中断,实际 %q", res.Text)
 	}
 }

@@ -75,3 +75,19 @@ func TestFromEnv_PermissionMode(t *testing.T) {
 		t.Errorf("应被覆盖为 ask,实际 %q", cfg.PermissionMode)
 	}
 }
+
+// 行为:MaxTokens 默认 8192,可由 DEV_CODE_MAX_TOKENS 覆盖(非法值回退默认)。
+func TestFromEnv_MaxTokens(t *testing.T) {
+	t.Setenv("DEV_CODE_MAX_TOKENS", "")
+	if cfg := FromEnv(); cfg.MaxTokens != DefaultMaxTokens {
+		t.Errorf("默认应 %d,实际 %d", DefaultMaxTokens, cfg.MaxTokens)
+	}
+	t.Setenv("DEV_CODE_MAX_TOKENS", "16384")
+	if cfg := FromEnv(); cfg.MaxTokens != 16384 {
+		t.Errorf("应被覆盖为 16384,实际 %d", cfg.MaxTokens)
+	}
+	t.Setenv("DEV_CODE_MAX_TOKENS", "not-a-number")
+	if cfg := FromEnv(); cfg.MaxTokens != DefaultMaxTokens {
+		t.Errorf("非法值应回退默认 %d,实际 %d", DefaultMaxTokens, cfg.MaxTokens)
+	}
+}

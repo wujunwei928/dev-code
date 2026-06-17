@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -61,14 +63,21 @@ func (t *BashTool) Run(ctx context.Context, params json.RawMessage) (Result, err
 	if t.workdir != "" {
 		cmd.Dir = t.workdir
 	}
+	// 进程组隔离:ctx 取消时杀整个进程组(sh 及其子孙),避免孤儿进程与 cmd.Run 阻塞
+	// 到最长孙进程结束(否则 REPL 的"中断当前回合"会被长命令卡死)。
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return os.ErrProcessDone
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	err := cmd.Run()
-	if runCtx.Err() == context.DeadlineExceeded {
-		return ErrorResult(fmt.Sprintf("命令超时(%ds 后被终止)", timeout)), nil
-	}
+	interrupted := runCtx.Err() != nil // 自身超时或被 parent ctx 取消(如 Agent 中断)
 
 	exitCode := 0
 	isError := false
@@ -76,14 +85,20 @@ func (t *BashTool) Run(ctx context.Context, params json.RawMessage) (Result, err
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			exitCode = exitErr.ExitCode()
-			isError = true // 非零 exit:命令失败,回灌为错误供 Agent 自愈
 		} else {
-			return ErrorResult(fmt.Sprintf("命令执行失败: %v", err)), nil
+			exitCode = -1
 		}
+		isError = true
+	}
+
+	// 超时/中断:拼上已捕获的部分输出,便于 Agent 据此自愈(而非丢弃)。
+	if interrupted {
+		hint := fmt.Sprintf("命令被中断(超时 %ds 或手动取消)", timeout)
+		return ErrorResult(formatBashOutput(stdout.Bytes(), stderr.Bytes(), exitCode) + "\n⚠ " + hint), nil
 	}
 
 	res := TextResult(formatBashOutput(stdout.Bytes(), stderr.Bytes(), exitCode))
-	res.IsError = isError
+	res.IsError = isError // 非零 exit:命令失败,回灌为错误供 Agent 自愈
 	return res, nil
 }
 

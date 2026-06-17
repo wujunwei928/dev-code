@@ -101,7 +101,8 @@ func extractToolUses(msg anthropic.Message) []anthropic.ToolUseBlock {
 	return uses
 }
 
-// executeTools 逐一执行 tool_use,返回配对 tool_use_id 的 tool_result 内容块。
+// executeTools 逐一(串行)执行 tool_use,返回配对 tool_use_id 的 tool_result 内容块。
+// MVP 串行执行:保持 tool_result 顺序、简化权限确认;并行执行后置。
 func (a *Agent) executeTools(ctx context.Context, uses []anthropic.ToolUseBlock) []anthropic.ContentBlockParamUnion {
 	results := make([]anthropic.ContentBlockParamUnion, 0, len(uses))
 	for _, u := range uses {

@@ -46,6 +46,9 @@ func (t *EditTool) Run(_ context.Context, params json.RawMessage) (Result, error
 	if in.OldString == "" {
 		return ErrorResult("old_string 不能为空"), nil
 	}
+	if in.OldString == in.NewString {
+		return ErrorResult("old_string 与 new_string 相同,无需替换"), nil
+	}
 	path := resolvePath(t.workdir, in.Path)
 	data, err := os.ReadFile(path)
 	if err != nil {
