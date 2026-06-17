@@ -1,5 +1,5 @@
-// Package repl 实现终端交互层:读取用户输入、驱动模型调用、流式渲染输出,
-// 并维护多轮会话历史。后续可在此层套 TUI,不动 agent 核心。
+// Package repl 实现终端交互层:读取用户输入、驱动 agent 完成一个回合、流式渲染输出。
+// 后续可在此层套 TUI,不动 agent 核心。
 package repl
 
 import (
@@ -9,16 +9,15 @@ import (
 	"io"
 	"strings"
 
-	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/wujunwei928/dev-code/internal/agent"
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/session"
 )
 
 // REPL 是终端交互循环。
 type REPL struct {
-	model   llm.LanguageModel
+	agent   *agent.Agent
 	session *session.Session
-	system  []anthropic.TextBlockParam
 	in      *bufio.Reader
 	out     io.Writer
 	prompt  string
@@ -26,12 +25,11 @@ type REPL struct {
 
 // Config 用于构造 REPL。
 type Config struct {
-	Model   llm.LanguageModel          // Provider
-	Session *session.Session           // 会话历史
-	System  []anthropic.TextBlockParam // System Prompt 装配结果
-	In      io.Reader                  // 用户输入流
-	Out     io.Writer                  // 输出流
-	Prompt  string                     // 提示符,留空用 "> "
+	Agent   *agent.Agent // agent loop(持有 model + tools + system)
+	Session *session.Session
+	In      io.Reader // 用户输入流
+	Out     io.Writer // 输出流
+	Prompt  string    // 提示符,留空用 "> "
 }
 
 // New 构造 REPL。
@@ -40,9 +38,8 @@ func New(cfg Config) *REPL {
 		cfg.Prompt = "> "
 	}
 	return &REPL{
-		model:   cfg.Model,
+		agent:   cfg.Agent,
 		session: cfg.Session,
-		system:  cfg.System,
 		in:      bufio.NewReader(cfg.In),
 		out:     cfg.Out,
 		prompt:  cfg.Prompt,
@@ -76,33 +73,22 @@ func (r *REPL) Run(ctx context.Context) error {
 				// ctx 取消(如 Ctrl+C):直接退出,不打印工具/模型错误。
 				return ctx.Err()
 			}
-			// Issue 01 验收:API 失败时输出清晰错误信息,不崩溃,回到提示符。
+			// 失败由 agent 回滚历史;REPL 仅打印错误,回到提示符。
 			fmt.Fprintf(r.out, "⚠ %v\n", err)
 		}
 	}
 }
 
-// handleTurn 处理一次用户输入:发起模型调用、流式渲染、写回历史。
-// 失败时不污染历史(本次输入不写入),以便用户重试。
+// handleTurn 驱动 agent 完成一个回合(可能含多轮工具调用),流式渲染文本增量。
 func (r *REPL) handleTurn(ctx context.Context, input string) error {
-	// 临时构造本次请求消息:当前历史 + 本次 user 输入(不立即写入 session)。
-	messages := append(r.session.Messages(), anthropic.NewUserMessage(anthropic.NewTextBlock(input)))
-	call := llm.Call{
-		System:   r.system,
-		Messages: messages,
-	}
-	msg, err := r.model.Stream(ctx, call, func(e llm.Event) {
+	if err := r.agent.Run(ctx, r.session, input, func(e llm.Event) {
 		if e.Type == llm.EventTextDelta {
 			fmt.Fprint(r.out, e.TextDelta)
 		}
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	fmt.Fprintln(r.out)
-	// 成功才写回历史。
-	r.session.AppendUser(input)
-	r.session.Append(msg.ToParam())
 	return nil
 }
 

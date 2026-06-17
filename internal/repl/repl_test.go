@@ -7,16 +7,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wujunwei928/dev-code/internal/agent"
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/llm/llmtest"
 	"github.com/wujunwei928/dev-code/internal/session"
 )
 
-// newTestREPL 构造一个注入 fake model 与字符串输入的 REPL,返回它和输出缓冲。
+// newTestREPL 构造一个用 fake model(无工具)驱动 agent 的 REPL,返回它和输出缓冲。
+// agent 无工具时退化为单轮,行为等价于直接调模型。
 func newTestREPL(model llm.LanguageModel, sess *session.Session, input string) (*REPL, *bytes.Buffer) {
 	out := &bytes.Buffer{}
+	a := agent.New(agent.Config{Model: model})
 	r := New(Config{
-		Model:   model,
+		Agent:   a,
 		Session: sess,
 		In:      strings.NewReader(input),
 		Out:     out,

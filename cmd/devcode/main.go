@@ -8,11 +8,13 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/wujunwei928/dev-code/internal/agent"
 	"github.com/wujunwei928/dev-code/internal/config"
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/prompt"
 	"github.com/wujunwei928/dev-code/internal/repl"
 	"github.com/wujunwei928/dev-code/internal/session"
+	"github.com/wujunwei928/dev-code/internal/tool"
 )
 
 func main() {
@@ -27,6 +29,8 @@ func main() {
 
 	model := llm.NewAnthropicClient(cfg.APIKey, cfg.BaseURL, cfg.Model, cfg.MaxTokens)
 	system := prompt.System(cfg.Workdir)
+	tools := tool.NewRegistry(tool.NewRead(cfg.Workdir))
+	ag := agent.New(agent.Config{Model: model, Tools: tools, System: system})
 	sess := session.New()
 
 	// Ctrl+C / SIGTERM 触发 ctx 取消,REPL 退出当前回合并结束。
@@ -34,9 +38,8 @@ func main() {
 	defer stop()
 
 	r := repl.New(repl.Config{
-		Model:   model,
+		Agent:   ag,
 		Session: sess,
-		System:  system,
 		In:      os.Stdin,
 		Out:     os.Stdout,
 	})

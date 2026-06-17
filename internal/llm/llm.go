@@ -42,11 +42,12 @@ const (
 
 // Call 是一次模型调用请求(Anthropic Messages 格式)。
 type Call struct {
-	Model     anthropic.Model // 留空则用 client 默认模型
-	MaxTokens int64           // 留空(<=0)则用 client 默认值
-	System    []anthropic.TextBlockParam
-	Messages  []anthropic.MessageParam
-	// Issue 02 起补充:Tools、ToolChoice。
+	Model      anthropic.Model // 留空则用 client 默认模型
+	MaxTokens  int64           // 留空(<=0)则用 client 默认值
+	System     []anthropic.TextBlockParam
+	Messages   []anthropic.MessageParam
+	Tools      []anthropic.ToolUnionParam     // 工具定义;留空则不启用工具
+	ToolChoice anthropic.ToolChoiceUnionParam // 留空则由模型自主决定是否调用工具
 }
 
 // AnthropicClient 是基于 anthropic-sdk-go 的 Claude 兼容 Provider 实现。
@@ -91,10 +92,12 @@ func (c *AnthropicClient) Stream(ctx context.Context, call Call, onEvent EventHa
 	}
 
 	params := anthropic.MessageNewParams{
-		Model:     model,
-		MaxTokens: maxTokens,
-		System:    call.System,
-		Messages:  call.Messages,
+		Model:      model,
+		MaxTokens:  maxTokens,
+		System:     call.System,
+		Messages:   call.Messages,
+		Tools:      call.Tools,
+		ToolChoice: call.ToolChoice,
 	}
 
 	stream := c.client.Messages.NewStreaming(ctx, params)

@@ -1,0 +1,176 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/wujunwei928/dev-code/internal/llm"
+	"github.com/wujunwei928/dev-code/internal/llm/llmtest"
+	"github.com/wujunwei928/dev-code/internal/session"
+	"github.com/wujunwei928/dev-code/internal/tool"
+)
+
+func agentWith(model llm.LanguageModel, workdir string) *Agent {
+	return New(Config{
+		Model: model,
+		Tools: tool.NewRegistry(tool.NewRead(workdir)),
+	})
+}
+
+// 行为:模型不发起工具调用时,Turn 在一次调用后自然结束,无续跑。
+func TestRun_NoToolUseEndsTurn(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(llmtest.TextResponse("纯文本回复"))
+	a := agentWith(model, t.TempDir())
+
+	if err := a.Run(context.Background(), sess, "你好", nil); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	if model.Calls() != 1 {
+		t.Errorf("无工具时应只调用 1 次,实际 %d", model.Calls())
+	}
+	if sess.Len() != 2 {
+		t.Errorf("历史应为 user+assistant 共 2 条,实际 %d", sess.Len())
+	}
+}
+
+// 行为:模型发起 Read → 执行 → tool_result 按 tool_use_id 配对回灌 → 续跑 → 文本结束。
+// 真实 Read 在 t.TempDir() 上读取真实文件,验证端到端编排。
+func TestRun_ReadToolFedBackAndContinues(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "note.txt"), []byte("文件内容 ABC"), 0o644)
+
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ToolUseResponse("toolu_1", "Read", map[string]any{"path": "note.txt"}),
+		llmtest.TextResponse("已读取文件"),
+	)
+	a := agentWith(model, dir)
+
+	if err := a.Run(context.Background(), sess, "读 note.txt", nil); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	if model.Calls() != 2 {
+		t.Fatalf("应调用 2 次(工具+续跑),实际 %d", model.Calls())
+	}
+	// 第二次调用的 messages 应含 [user, assistant(tool_use), user(tool_result)]。
+	recv := model.Received()
+	toolResultMsg := recv[1].Messages[2]
+	if toolResultMsg.Role != "user" {
+		t.Fatalf("第 3 条应为 user(tool_result),实际角色 %q", toolResultMsg.Role)
+	}
+	tr := toolResultMsg.Content[0].OfToolResult
+	if tr == nil {
+		t.Fatal("应含 tool_result block")
+	}
+	if tr.ToolUseID != "toolu_1" {
+		t.Errorf("tool_use_id 应配对为 toolu_1,实际 %q", tr.ToolUseID)
+	}
+	if got := tr.Content[0].OfText.Text; !strings.Contains(got, "文件内容 ABC") {
+		t.Errorf("tool_result 应含真实文件内容,实际 %q", got)
+	}
+}
+
+// 行为:工具报错(文件不存在)作为 is_error tool_result 回灌,Agent 续跑自愈。
+func TestRun_ToolErrorFedBack(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ToolUseResponse("toolu_1", "Read", map[string]any{"path": "不存在.txt"}),
+		llmtest.TextResponse("文件不存在,换个思路"),
+	)
+	a := agentWith(model, t.TempDir())
+
+	if err := a.Run(context.Background(), sess, "读 不存在.txt", nil); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	tr := model.Received()[1].Messages[2].Content[0].OfToolResult
+	if tr == nil {
+		t.Fatal("应有 tool_result")
+	}
+	if !tr.IsError.Value {
+		t.Error("工具错误回灌应标记 is_error")
+	}
+	if got := tr.Content[0].OfText.Text; !strings.Contains(got, "不存在") {
+		t.Errorf("错误信息应回灌,实际 %q", got)
+	}
+}
+
+// 行为:未知工具名回灌 is_error tool_result,Agent 续跑。
+func TestRun_UnknownToolFedBack(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ToolUseResponse("toolu_1", "Bogus", map[string]any{}),
+		llmtest.TextResponse("收到未知工具错误"),
+	)
+	a := agentWith(model, t.TempDir())
+
+	if err := a.Run(context.Background(), sess, "x", nil); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	tr := model.Received()[1].Messages[2].Content[0].OfToolResult
+	if !tr.IsError.Value {
+		t.Error("未知工具应回灌 is_error")
+	}
+	if got := tr.Content[0].OfText.Text; !strings.Contains(got, "Bogus") {
+		t.Errorf("错误信息应含工具名,实际 %q", got)
+	}
+}
+
+// 行为:持续 tool_use 不收敛时,达到最大回合数报错(防失控循环)。
+func TestRun_MaxTurnsGuard(t *testing.T) {
+	sess := session.New()
+	responses := make([]llmtest.Response, 0, 60)
+	for range 60 {
+		responses = append(responses, llmtest.ToolUseResponse("toolu_loop", "Read", map[string]any{"path": "x"}))
+	}
+	model := llmtest.NewScriptedModel(responses...)
+	a := agentWith(model, t.TempDir())
+
+	err := a.Run(context.Background(), sess, "x", nil)
+	if err == nil {
+		t.Fatal("应因超出最大回合数报错")
+	}
+	if !strings.Contains(err.Error(), "最大回合") {
+		t.Errorf("错误应提及最大回合数,实际 %v", err)
+	}
+}
+
+// 行为:ctx 取消时 Run 返回,不继续循环。
+func TestRun_ContextCancel(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(llmtest.TextResponse("x"))
+	a := agentWith(model, t.TempDir())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := a.Run(ctx, sess, "你好", nil); err == nil {
+		t.Fatal("ctx 取消时 Run 应返回错误")
+	}
+}
+
+// 行为:模型调用失败时回滚本次回合,历史回到调用前;后续可干净重试。
+func TestRun_StreamErrorRollsBack(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ErrorResponse(errors.New("网络错误")),
+		llmtest.TextResponse("重试成功"),
+	)
+	a := agentWith(model, t.TempDir())
+
+	if err := a.Run(context.Background(), sess, "第一句", nil); err == nil {
+		t.Fatal("第一次应返回错误")
+	}
+	if sess.Len() != 0 {
+		t.Errorf("失败应回滚,历史应为空,实际 %d", sess.Len())
+	}
+	if err := a.Run(context.Background(), sess, "第二句", nil); err != nil {
+		t.Fatalf("第二次应成功: %v", err)
+	}
+	if sess.Len() != 2 {
+		t.Errorf("第二次成功后历史应 2 条,实际 %d", sess.Len())
+	}
+}

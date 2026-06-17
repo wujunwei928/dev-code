@@ -40,3 +40,14 @@ func (s *Session) Messages() []anthropic.MessageParam {
 func (s *Session) Len() int {
 	return len(s.messages)
 }
+
+// Truncate 截断历史至前 n 条(n 越界按边界处理)。用于回滚未完成的回合。
+func (s *Session) Truncate(n int) {
+	if n < 0 {
+		n = 0
+	}
+	if n > len(s.messages) {
+		n = len(s.messages)
+	}
+	s.messages = s.messages[:n]
+}

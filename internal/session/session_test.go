@@ -81,3 +81,24 @@ func TestMessagesReturnsIndependentSlice(t *testing.T) {
 		t.Fatalf("返回 slice 首条文本应仍为 %q,实际 %q", "原始", got[0].Content[0].OfText.Text)
 	}
 }
+
+// 行为:Truncate 截断历史,越界不 panic。
+func TestTruncate(t *testing.T) {
+	s := New()
+	s.AppendUser("a")
+	s.Append(anthropic.NewAssistantMessage(anthropic.NewTextBlock("b")))
+	s.AppendUser("c")
+
+	s.Truncate(2)
+	if s.Len() != 2 {
+		t.Fatalf("Truncate(2) 后应剩 2 条,实际 %d", s.Len())
+	}
+	s.Truncate(10) // 越界不 panic
+	if s.Len() != 2 {
+		t.Fatalf("越界 Truncate 不应改变长度,实际 %d", s.Len())
+	}
+	s.Truncate(0)
+	if s.Len() != 0 {
+		t.Fatalf("Truncate(0) 后应为空,实际 %d", s.Len())
+	}
+}

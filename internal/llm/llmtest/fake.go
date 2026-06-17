@@ -108,3 +108,19 @@ func TextResponse(text string) Response {
 func ErrorResponse(err error) Response {
 	return Response{Err: err}
 }
+
+// jsonString 把字符串序列化为合法 JSON 字符串字面量(含引号与转义)。
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+// ToolUseResponse 构造一个 tool_use 响应:模型请求调用 name 工具,
+// input 序列化为 tool_use 的输入(模型据此触发工具执行)。
+func ToolUseResponse(id, name string, input any) Response {
+	inputJSON, _ := json.Marshal(input)
+	return Response{
+		Message: assistantMessage(blockFromJSON(
+			`{"type":"tool_use","id":` + jsonString(id) + `,"name":` + jsonString(name) + `,"input":` + string(inputJSON) + `}`)),
+	}
+}
