@@ -1,0 +1,65 @@
+# ===== Go 编译产物 =====
+# 操作系统特定的可执行文件
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# 主程序二进制（无后缀）。请把下面两行换成你的项目名/二进制名，
+# 或保留通配形式以匹配 cmd/ 下各子程序的产物：
+# /your-app-name
+# /your-app-name.exe
+# /cmd/*/your-app-name
+
+# ===== 测试与覆盖率 =====
+*.test
+*.prof
+*.out
+coverage.txt
+coverage.html
+coverage.xml
+
+# ===== Go Modules / Workspace =====
+# 本地 workspace 文件（go work）通常不入库
+go.work
+go.work.sum
+
+# vendor 目录默认不提交（如需提交 vendor，请注释下一行）
+/vendor/
+
+# ===== IDE / 编辑器 =====
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.settings/
+.history/
+
+# ===== 操作系统生成文件 =====
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# ===== 日志与临时文件 =====
+*.log
+*.tmp
+tmp/
+
+# ===== 敏感信息 / 环境变量 =====
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ===== 项目本地数据 =====
+# 本地 issue tracker（见 docs/agents/issue-tracker.md），不上传远端
+.scratch/
