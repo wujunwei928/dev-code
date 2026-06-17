@@ -264,3 +264,37 @@ func TestRun_AskGateApprovesReadOnlyDeniesDanger(t *testing.T) {
 		t.Error("Bash 拒绝应回灌 is_error tool_result 含'拒绝'")
 	}
 }
+
+// 行为:工具报错后 Agent 换路径自愈——错路径 Read 失败 → 换对路径 Read 成功 → 总结。
+func TestRun_ErrorRecovery(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "real.txt"), []byte("正确内容"), 0o644)
+
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ToolUseResponse("t1", "Read", map[string]any{"path": "wrong.txt"}), // 错路径,报错
+		llmtest.ToolUseResponse("t2", "Read", map[string]any{"path": "real.txt"}),  // 对路径,成功
+		llmtest.TextResponse("已找到正确文件并读取"),
+	)
+	a := agentWith(model, dir)
+
+	if err := a.Run(context.Background(), sess, "读 real.txt", nil); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	if model.Calls() != 3 {
+		t.Fatalf("应调用 3 次(错路径→对路径→总结),实际 %d", model.Calls())
+	}
+	// 第二次 Read(对路径)的 tool_result 应含正确内容。
+	recv := model.Received()
+	var lastResult string
+	for _, m := range recv[2].Messages {
+		for _, c := range m.Content {
+			if tr := c.OfToolResult; tr != nil && len(tr.Content) > 0 && tr.Content[0].OfText != nil {
+				lastResult = tr.Content[0].OfText.Text
+			}
+		}
+	}
+	if !strings.Contains(lastResult, "正确内容") {
+		t.Errorf("对路径 Read 应读到正确内容,实际 %q", lastResult)
+	}
+}

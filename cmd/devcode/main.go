@@ -49,8 +49,8 @@ func main() {
 	ag := agent.New(agent.Config{Model: model, Tools: tools, System: system, Gate: gate})
 	sess := session.New()
 
-	// Ctrl+C / SIGTERM 触发 ctx 取消,REPL 退出当前回合并结束。
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGTERM 触发 ctx 取消退出程序;SIGINT 交由 REPL 处理(中断当前回合回提示符)。
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 
 	r := repl.New(repl.Config{

@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	anthropic "github.com/anthropics/anthropic-sdk-go"
 	"github.com/wujunwei928/dev-code/internal/agent"
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/llm/llmtest"
@@ -183,5 +187,70 @@ func TestUnknownSlashCommand(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "未知命令") {
 		t.Errorf("未知命令应给出提示,实际 %q", out.String())
+	}
+}
+
+// blockingModel 是一个在 Stream 中阻塞直至 ctx 取消的 fake,用于测试中断。
+type blockingModel struct {
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (m *blockingModel) Stream(ctx context.Context, _ llm.Call, _ llm.EventHandler) (anthropic.Message, error) {
+	m.once.Do(func() { close(m.ready) })
+	<-ctx.Done()
+	return anthropic.Message{}, ctx.Err()
+}
+
+// 行为:Agent 执行中中断当前 Turn,取消进行中的请求并回到提示符。
+func TestInterruptTurnReturnsToPrompt(t *testing.T) {
+	sess := session.New()
+	m := &blockingModel{ready: make(chan struct{})}
+	a := agent.New(agent.Config{Model: m})
+	out := &bytes.Buffer{}
+	inR, inW := io.Pipe()
+	r := New(Config{Agent: a, Session: sess, In: inR, Out: out})
+
+	done := make(chan error, 1)
+	go func() { done <- r.Run(context.Background()) }()
+
+	go func() { _, _ = inW.Write([]byte("开始\n")) }()
+	<-m.ready // 等 Turn 进入 Stream
+	r.InterruptCurrentTurn()
+
+	go func() {
+		_, _ = inW.Write([]byte("/exit\n"))
+		_ = inW.Close()
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run 应正常退出,实际 %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run 未在超时内退出(可能中断后未回到提示符)")
+	}
+	if !strings.Contains(out.String(), "已中断") {
+		t.Errorf("中断后应提示'已中断',实际 %q", out.String())
+	}
+}
+
+// 行为:token 超限时给出明确提示而非崩溃。
+func TestContextLengthExceededHint(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ErrorResponse(llm.ErrContextLengthExceeded),
+		llmtest.TextResponse("ok"),
+	)
+	a := agent.New(agent.Config{Model: model})
+	out := &bytes.Buffer{}
+	r := New(Config{Agent: a, Session: sess, In: strings.NewReader("hi\n/exit\n"), Out: out})
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	if !strings.Contains(out.String(), "上下文") {
+		t.Errorf("超限应提示上下文超限,实际 %q", out.String())
 	}
 }

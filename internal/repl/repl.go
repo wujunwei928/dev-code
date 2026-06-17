@@ -1,13 +1,18 @@
 // Package repl 实现终端交互层:读取用户输入、驱动 agent 完成一个回合、流式渲染输出,
-// 并处理斜杠命令(/mode 切换权限、/exit 退出)。后续可在此层套 TUI,不动 agent 核心。
+// 并处理斜杠命令(/mode 切换权限、/exit 退出)。每个回合运行在独立的 turnCtx 中,
+// 可被 SIGINT 中断并回到提示符。后续可在此层套 TUI,不动 agent 核心。
 package repl
 
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"strings"
+	"sync"
 
 	"github.com/wujunwei928/dev-code/internal/agent"
 	"github.com/wujunwei928/dev-code/internal/llm"
@@ -23,6 +28,9 @@ type REPL struct {
 	in      *bufio.Reader
 	out     io.Writer
 	prompt  string
+
+	mu            sync.Mutex
+	currentCancel context.CancelFunc // 当前 Turn 的取消函数;nil 表示空闲
 }
 
 // Config 用于构造 REPL。
@@ -45,29 +53,40 @@ func New(cfg Config) *REPL {
 	if !ok {
 		in = bufio.NewReader(cfg.In)
 	}
-	return &REPL{
-		agent:   cfg.Agent,
-		session: cfg.Session,
-		gate:    cfg.Gate,
-		in:      in,
-		out:     cfg.Out,
-		prompt:  cfg.Prompt,
-	}
+	return &REPL{agent: cfg.Agent, session: cfg.Session, gate: cfg.Gate, in: in, out: cfg.Out, prompt: cfg.Prompt}
 }
 
-// Run 运行 REPL 主循环,直到遇到 /exit、输入结束(EOF)或 ctx 取消。
+// Run 运行 REPL 主循环。
+// SIGINT:Turn 执行中则中断当前回合并回到提示符;空闲时则退出整个 REPL。
 func (r *REPL) Run(ctx context.Context) error {
+	ctx, cancelProgram := context.WithCancel(ctx)
+	defer cancelProgram()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	defer signal.Stop(sigCh)
+	go func() {
+		for range sigCh {
+			if !r.InterruptCurrentTurn() {
+				cancelProgram() // 空闲时 Ctrl+C 退出
+			}
+		}
+	}()
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		fmt.Fprint(r.out, r.prompt)
-		line, err := r.readLine()
+		line, err := r.readLine(ctx)
 		if err == io.EOF {
 			fmt.Fprintln(r.out)
 			return nil
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return err
 		}
 		line = strings.TrimSpace(line)
@@ -82,9 +101,18 @@ func (r *REPL) Run(ctx context.Context) error {
 		}
 		if err := r.handleTurn(ctx, line); err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err() // ctx 取消(如 Ctrl+C):直接退出,不打印错误
+				return ctx.Err()
 			}
-			// 失败由 agent 回滚历史;REPL 仅打印错误,回到提示符。
+			if errors.Is(err, context.Canceled) {
+				// Turn 被中断(如 Ctrl+C):回到提示符。
+				fmt.Fprintln(r.out, "\n(已中断当前回合)")
+				continue
+			}
+			if llm.IsContextLengthExceeded(err) {
+				fmt.Fprintln(r.out, "\n⚠ 会话过长,超出模型上下文上限;请新开会话(MVP 不自动压缩)")
+				continue
+			}
+			// 其余失败由 agent 回滚历史;REPL 仅打印错误,回到提示符。
 			fmt.Fprintf(r.out, "⚠ %v\n", err)
 		}
 	}
@@ -124,9 +152,12 @@ func (r *REPL) handleMode(parts []string) {
 	}
 }
 
-// handleTurn 驱动 agent 完成一个回合(可能含多轮工具调用),流式渲染文本增量。
+// handleTurn 在独立 turnCtx 中驱动 agent;turnCtx 可被 InterruptCurrentTurn 取消。
 func (r *REPL) handleTurn(ctx context.Context, input string) error {
-	if err := r.agent.Run(ctx, r.session, input, func(e llm.Event) {
+	turnCtx, cancel := context.WithCancel(ctx)
+	r.setCurrentCancel(cancel)
+	defer r.setCurrentCancel(nil)
+	if err := r.agent.Run(turnCtx, r.session, input, func(e llm.Event) {
 		if e.Type == llm.EventTextDelta {
 			fmt.Fprint(r.out, e.TextDelta)
 		}
@@ -137,18 +168,48 @@ func (r *REPL) handleTurn(ctx context.Context, input string) error {
 	return nil
 }
 
-// readLine 读取一行输入,去除末尾换行。
-// 仅当未读到任何内容就遇到 EOF 时返回 io.EOF。
-func (r *REPL) readLine() (string, error) {
-	line, err := r.in.ReadString('\n')
-	line = strings.TrimRight(line, "\r\n")
-	if err == nil {
-		return line, nil
+func (r *REPL) setCurrentCancel(c context.CancelFunc) {
+	r.mu.Lock()
+	r.currentCancel = c
+	r.mu.Unlock()
+}
+
+// InterruptCurrentTurn 取消当前正在执行的回合;返回是否确有回合被中断。
+func (r *REPL) InterruptCurrentTurn() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.currentCancel != nil {
+		r.currentCancel()
+		return true
 	}
-	if err == io.EOF && line != "" {
-		return line, nil // 有内容伴随 EOF,先返回内容
+	return false
+}
+
+// readLine 读取一行输入并响应 ctx(空闲时 SIGINT 经 cancelProgram 取消 ctx 使其返回)。
+// 注:ctx 取消时读取 goroutine 仍会阻塞在底层 Read 上直至输入到达或流关闭(MVP 接受)。
+func (r *REPL) readLine(ctx context.Context) (string, error) {
+	type result struct {
+		line string
+		err  error
 	}
-	return "", err // 纯 EOF 或其他错误
+	ch := make(chan result, 1)
+	go func() {
+		line, err := r.in.ReadString('\n')
+		ch <- result{line, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		line := strings.TrimRight(res.line, "\r\n")
+		if res.err == nil {
+			return line, nil
+		}
+		if res.err == io.EOF && line != "" {
+			return line, nil
+		}
+		return "", res.err
+	}
 }
 
 // isExitCommand 报告输入是否为退出命令。
