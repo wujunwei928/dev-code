@@ -6,11 +6,10 @@
 *.so
 *.dylib
 
-# 主程序二进制（无后缀）。请把下面两行换成你的项目名/二进制名，
-# 或保留通配形式以匹配 cmd/ 下各子程序的产物：
-# /your-app-name
-# /your-app-name.exe
-# /cmd/*/your-app-name
+# 主程序二进制(devcode)
+/devcode
+/devcode.exe
+/cmd/*/devcode
 
 # ===== 测试与覆盖率 =====
 *.test

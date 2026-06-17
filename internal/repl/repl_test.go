@@ -1,0 +1,143 @@
+package repl
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/wujunwei928/dev-code/internal/llm"
+	"github.com/wujunwei928/dev-code/internal/llm/llmtest"
+	"github.com/wujunwei928/dev-code/internal/session"
+)
+
+// newTestREPL 构造一个注入 fake model 与字符串输入的 REPL,返回它和输出缓冲。
+func newTestREPL(model llm.LanguageModel, sess *session.Session, input string) (*REPL, *bytes.Buffer) {
+	out := &bytes.Buffer{}
+	r := New(Config{
+		Model:   model,
+		Session: sess,
+		In:      strings.NewReader(input),
+		Out:     out,
+	})
+	return r, out
+}
+
+// 行为:单轮——用户输入后,模型回复被流式写入输出,历史记录 user+assistant。
+func TestSingleTurnStreamsReply(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(llmtest.TextResponse("你好,我是 dev-code"))
+	r, out := newTestREPL(model, sess, "你好\n/exit\n")
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 不应报错: %v", err)
+	}
+	if !strings.Contains(out.String(), "你好,我是 dev-code") {
+		t.Errorf("输出应含模型回复,实际:\n%s", out.String())
+	}
+	if sess.Len() != 2 {
+		t.Errorf("历史应有 user+assistant 共 2 条,实际 %d", sess.Len())
+	}
+	if model.Calls() != 1 {
+		t.Errorf("模型应被调用 1 次,实际 %d", model.Calls())
+	}
+}
+
+// 行为:多轮——第二轮请求携带第一轮历史(user1, assistant1, user2)。
+func TestMultipleTurnsCarryHistory(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.TextResponse("回复一"),
+		llmtest.TextResponse("回复二"),
+	)
+	r, out := newTestREPL(model, sess, "第一轮\n第二轮\n/exit\n")
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 不应报错: %v", err)
+	}
+	if model.Calls() != 2 {
+		t.Fatalf("模型应被调用 2 次,实际 %d", model.Calls())
+	}
+	recv := model.Received()
+	if got := len(recv[1].Messages); got != 3 {
+		t.Fatalf("第二次调用历史应含 3 条消息(user1,assistant1,user2),实际 %d", got)
+	}
+	if !strings.Contains(out.String(), "回复一") || !strings.Contains(out.String(), "回复二") {
+		t.Errorf("输出应含两轮回复,实际:\n%s", out.String())
+	}
+}
+
+// 行为:/exit 命令直接退出,不触发模型调用。
+func TestExitCommandStopsLoop(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel() // 无响应;若被调用会报错
+	r, _ := newTestREPL(model, sess, "/exit\n")
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 不应报错: %v", err)
+	}
+	if model.Calls() != 0 {
+		t.Errorf("/exit 应直接退出,不应调用模型,实际调用 %d 次", model.Calls())
+	}
+}
+
+// 行为:API 调用失败时输出错误信息,REPL 不崩溃,继续处理后续输入。
+func TestErrorDoesNotCrash(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ErrorResponse(errors.New("鉴权失败")),
+		llmtest.TextResponse("恢复后的回复"),
+	)
+	r, out := newTestREPL(model, sess, "第一条\n第二条\n/exit\n")
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 不应因模型错误而中断: %v", err)
+	}
+	if !strings.Contains(out.String(), "鉴权失败") {
+		t.Errorf("输出应含错误信息,实际:\n%s", out.String())
+	}
+	if model.Calls() != 2 {
+		t.Errorf("失败后应继续到第二次调用,实际 %d 次", model.Calls())
+	}
+	if !strings.Contains(out.String(), "恢复后的回复") {
+		t.Errorf("错误后应继续处理后续输入,实际:\n%s", out.String())
+	}
+	// 失败的那一轮不应写入历史,所以最终历史应只有成功那一轮的 2 条。
+	if sess.Len() != 2 {
+		t.Errorf("失败轮不写入历史,最终应 2 条,实际 %d", sess.Len())
+	}
+}
+
+// 行为:输入流 EOF(Ctrl+D 风格)时,已读到的最后一行被处理,然后正常退出。
+func TestEOFExitsCleanly(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(llmtest.TextResponse("收到"))
+	r, out := newTestREPL(model, sess, "嗨") // 末尾无换行,直接 EOF
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("EOF 应正常退出,实际报错: %v", err)
+	}
+	if model.Calls() != 1 {
+		t.Errorf("EOF 前应处理 '嗨' 这一行,实际调用 %d 次", model.Calls())
+	}
+	if !strings.Contains(out.String(), "收到") {
+		t.Errorf("应渲染模型回复,实际:\n%s", out.String())
+	}
+}
+
+// 行为:ctx 取消时 Run 返回(不忽略取消信号)。
+func TestContextCancelExits(t *testing.T) {
+	sess := session.New()
+	model := llmtest.NewScriptedModel(llmtest.TextResponse("x"))
+	r, _ := newTestREPL(model, sess, "你好\n/exit\n")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 预先取消
+	if err := r.Run(ctx); err == nil {
+		t.Fatal("ctx 已取消时 Run 应返回错误,实际返回 nil")
+	}
+	if model.Calls() != 0 {
+		t.Errorf("ctx 取消后不应调用模型,实际 %d 次", model.Calls())
+	}
+}

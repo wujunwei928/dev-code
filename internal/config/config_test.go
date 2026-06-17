@@ -1,0 +1,65 @@
+package config
+
+import "testing"
+
+// 行为:无任何环境变量时,回落到内置默认值(GLM 端点 + glm-4.6)。
+func TestFromEnv_DefaultsWhenEmpty(t *testing.T) {
+	for _, k := range []string{
+		"DEV_CODE_API_KEY", "ANTHROPIC_API_KEY",
+		"DEV_CODE_BASE_URL", "ANTHROPIC_BASE_URL",
+		"DEV_CODE_MODEL", "ANTHROPIC_MODEL",
+	} {
+		t.Setenv(k, "")
+	}
+
+	cfg := FromEnv()
+	if cfg.BaseURL != DefaultBaseURL {
+		t.Errorf("BaseURL 期望默认 %q,实际 %q", DefaultBaseURL, cfg.BaseURL)
+	}
+	if cfg.Model != DefaultModel {
+		t.Errorf("Model 期望默认 %q,实际 %q", DefaultModel, cfg.Model)
+	}
+	if cfg.MaxTokens != DefaultMaxTokens {
+		t.Errorf("MaxTokens 期望 %d,实际 %d", DefaultMaxTokens, cfg.MaxTokens)
+	}
+}
+
+// 行为:DEV_CODE_* 优先于默认值与 ANTHROPIC_* 兜底。
+func TestFromEnv_DevCodePrefixOverrides(t *testing.T) {
+	t.Setenv("DEV_CODE_API_KEY", "sk-dev")
+	t.Setenv("DEV_CODE_BASE_URL", "https://example.com/api")
+	t.Setenv("DEV_CODE_MODEL", "custom-model")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant") // 应被 DEV_CODE 覆盖
+
+	cfg := FromEnv()
+	if cfg.APIKey != "sk-dev" {
+		t.Errorf("APIKey 期望 sk-dev,实际 %q", cfg.APIKey)
+	}
+	if cfg.BaseURL != "https://example.com/api" {
+		t.Errorf("BaseURL 期望覆盖,实际 %q", cfg.BaseURL)
+	}
+	if cfg.Model != "custom-model" {
+		t.Errorf("Model 期望覆盖,实际 %q", cfg.Model)
+	}
+}
+
+// 行为:DEV_CODE_* 缺失时,兜底 ANTHROPIC_*。
+func TestFromEnv_AnthropicFallback(t *testing.T) {
+	for _, k := range []string{"DEV_CODE_API_KEY", "DEV_CODE_BASE_URL", "DEV_CODE_MODEL"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+	t.Setenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
+
+	cfg := FromEnv()
+	if cfg.APIKey != "sk-ant" {
+		t.Errorf("APIKey 应兜底 ANTHROPIC_API_KEY,实际 %q", cfg.APIKey)
+	}
+	if cfg.BaseURL != "https://api.anthropic.com" {
+		t.Errorf("BaseURL 应兜底,实际 %q", cfg.BaseURL)
+	}
+	if cfg.Model != "claude-sonnet-4-6" {
+		t.Errorf("Model 应兜底,实际 %q", cfg.Model)
+	}
+}
