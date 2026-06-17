@@ -1,5 +1,5 @@
-// Package repl 实现终端交互层:读取用户输入、驱动 agent 完成一个回合、流式渲染输出。
-// 后续可在此层套 TUI,不动 agent 核心。
+// Package repl 实现终端交互层:读取用户输入、驱动 agent 完成一个回合、流式渲染输出,
+// 并处理斜杠命令(/mode 切换权限、/exit 退出)。后续可在此层套 TUI,不动 agent 核心。
 package repl
 
 import (
@@ -11,6 +11,7 @@ import (
 
 	"github.com/wujunwei928/dev-code/internal/agent"
 	"github.com/wujunwei928/dev-code/internal/llm"
+	"github.com/wujunwei928/dev-code/internal/permission"
 	"github.com/wujunwei928/dev-code/internal/session"
 )
 
@@ -18,6 +19,7 @@ import (
 type REPL struct {
 	agent   *agent.Agent
 	session *session.Session
+	gate    *permission.Gate
 	in      *bufio.Reader
 	out     io.Writer
 	prompt  string
@@ -27,9 +29,10 @@ type REPL struct {
 type Config struct {
 	Agent   *agent.Agent // agent loop(持有 model + tools + system)
 	Session *session.Session
-	In      io.Reader // 用户输入流
-	Out     io.Writer // 输出流
-	Prompt  string    // 提示符,留空用 "> "
+	Gate    *permission.Gate // 用于 /mode 切换;可为 nil
+	In      io.Reader        // 用户输入流
+	Out     io.Writer        // 输出流
+	Prompt  string           // 提示符,留空用 "> "
 }
 
 // New 构造 REPL。
@@ -37,10 +40,16 @@ func New(cfg Config) *REPL {
 	if cfg.Prompt == "" {
 		cfg.Prompt = "> "
 	}
+	// 若传入的已是 *bufio.Reader(如与终端 askee 共享 stdin),直接复用避免双重缓冲。
+	in, ok := cfg.In.(*bufio.Reader)
+	if !ok {
+		in = bufio.NewReader(cfg.In)
+	}
 	return &REPL{
 		agent:   cfg.Agent,
 		session: cfg.Session,
-		in:      bufio.NewReader(cfg.In),
+		gate:    cfg.Gate,
+		in:      in,
 		out:     cfg.Out,
 		prompt:  cfg.Prompt,
 	}
@@ -68,14 +77,50 @@ func (r *REPL) Run(ctx context.Context) error {
 		if isExitCommand(line) {
 			return nil
 		}
+		if r.handleSlashCommand(line) {
+			continue
+		}
 		if err := r.handleTurn(ctx, line); err != nil {
 			if ctx.Err() != nil {
-				// ctx 取消(如 Ctrl+C):直接退出,不打印工具/模型错误。
-				return ctx.Err()
+				return ctx.Err() // ctx 取消(如 Ctrl+C):直接退出,不打印错误
 			}
 			// 失败由 agent 回滚历史;REPL 仅打印错误,回到提示符。
 			fmt.Fprintf(r.out, "⚠ %v\n", err)
 		}
+	}
+}
+
+// handleSlashCommand 处理斜杠命令;返回 true 表示已处理(不作为用户输入送 agent)。
+func (r *REPL) handleSlashCommand(line string) bool {
+	if !strings.HasPrefix(line, "/") {
+		return false
+	}
+	parts := strings.Fields(line)
+	switch parts[0] {
+	case "/mode":
+		r.handleMode(parts)
+	default:
+		fmt.Fprintf(r.out, "未知命令 %q(可用: /mode, /exit)\n", parts[0])
+	}
+	return true
+}
+
+// handleMode 处理 /mode [trust|ask]:无参数显示当前模式。
+func (r *REPL) handleMode(parts []string) {
+	if r.gate == nil {
+		fmt.Fprintln(r.out, "未启用权限安全闸")
+		return
+	}
+	if len(parts) < 2 {
+		fmt.Fprintf(r.out, "当前权限模式: %s\n用法: /mode trust|ask\n", r.gate.Mode())
+		return
+	}
+	switch permission.Mode(parts[1]) {
+	case permission.Trust, permission.Ask:
+		r.gate.SetMode(permission.Mode(parts[1]))
+		fmt.Fprintf(r.out, "权限模式已切换为: %s\n", parts[1])
+	default:
+		fmt.Fprintf(r.out, "未知模式 %q,可用: trust | ask\n", parts[1])
 	}
 }
 

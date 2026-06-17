@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/llm/llmtest"
+	"github.com/wujunwei928/dev-code/internal/permission"
 	"github.com/wujunwei928/dev-code/internal/session"
 	"github.com/wujunwei928/dev-code/internal/tool"
 )
@@ -216,5 +218,49 @@ func TestRun_ChainReadEditBash(t *testing.T) {
 	}
 	if !strings.Contains(lastToolResult, "v2") {
 		t.Errorf("Bash 的 tool_result 应含 Edit 后的 v2,实际 %q", lastToolResult)
+	}
+}
+
+// 行为:ask 模式下只读工具放行、危险工具经确认;拒绝以"用户拒绝"回灌。
+func TestRun_AskGateApprovesReadOnlyDeniesDanger(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "f.txt"), []byte("内容"), 0o644)
+
+	confirmCalls := 0
+	gate := permission.NewGate(permission.Ask, permission.AskeeFunc(func(name string, _ json.RawMessage) bool {
+		confirmCalls++
+		return false // 一律拒绝危险工具
+	}))
+
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ToolUseResponse("t1", "Read", map[string]any{"path": "f.txt"}),     // 只读,放行
+		llmtest.ToolUseResponse("t2", "Bash", map[string]any{"command": "echo x"}), // 危险,拒绝
+		llmtest.TextResponse("收到拒绝"),
+	)
+	a := New(Config{
+		Model: model,
+		Tools: tool.NewRegistry(tool.NewRead(dir), tool.NewBash(dir)),
+		Gate:  gate,
+	})
+
+	if err := a.Run(context.Background(), sess, "读 f.txt 再跑命令", nil); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	// 只读 Read 不触发确认;Bash 触发 1 次且被拒。
+	if confirmCalls != 1 {
+		t.Errorf("应仅对 Bash 触发 1 次确认,实际 %d", confirmCalls)
+	}
+	// 历史中应存在"用户拒绝"的 is_error tool_result。
+	var denied bool
+	for _, m := range model.Received()[2].Messages {
+		for _, c := range m.Content {
+			if r := c.OfToolResult; r != nil && r.IsError.Value && strings.Contains(r.Content[0].OfText.Text, "拒绝") {
+				denied = true
+			}
+		}
+	}
+	if !denied {
+		t.Error("Bash 拒绝应回灌 is_error tool_result 含'拒绝'")
 	}
 }

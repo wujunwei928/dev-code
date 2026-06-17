@@ -8,18 +8,20 @@ import "os"
 
 // 内置默认值:默认指向 GLM(智谱 BigModel)的 Claude 兼容端点。
 const (
-	DefaultBaseURL   = "https://open.bigmodel.cn/api/anthropic"
-	DefaultModel     = "glm-4.6"
-	DefaultMaxTokens = int64(8192)
+	DefaultBaseURL        = "https://open.bigmodel.cn/api/anthropic"
+	DefaultModel          = "glm-4.6"
+	DefaultMaxTokens      = int64(8192)
+	DefaultPermissionMode = "trust"
 )
 
 // Config 是 dev-code 的运行配置。
 type Config struct {
-	APIKey    string // Provider 鉴权密钥
-	BaseURL   string // Claude 兼容端点
-	Model     string // 模型名
-	MaxTokens int64  // 单次生成最大 token 数
-	Workdir   string // agent 工作目录(读写文件、执行命令的根)
+	APIKey         string // Provider 鉴权密钥
+	BaseURL        string // Claude 兼容端点
+	Model          string // 模型名
+	MaxTokens      int64  // 单次生成最大 token 数
+	Workdir        string // agent 工作目录(读写文件、执行命令的根)
+	PermissionMode string // 权限模式:trust | ask
 }
 
 // FromEnv 从环境变量构造配置。
@@ -27,14 +29,16 @@ type Config struct {
 // 读取顺序(前者优先):DEV_CODE_API_KEY > ANTHROPIC_API_KEY(无默认);
 // DEV_CODE_BASE_URL > ANTHROPIC_BASE_URL > 默认 GLM 端点;
 // DEV_CODE_MODEL > ANTHROPIC_MODEL > 默认 glm-4.6;
-// DEV_CODE_WORKDIR > 当前目录 "."。
+// DEV_CODE_WORKDIR > 当前目录 ".";
+// DEV_CODE_PERMISSION > 默认 trust。
 func FromEnv() Config {
 	return Config{
-		APIKey:    firstNonEmpty(os.Getenv("DEV_CODE_API_KEY"), os.Getenv("ANTHROPIC_API_KEY")),
-		BaseURL:   firstNonEmpty(os.Getenv("DEV_CODE_BASE_URL"), os.Getenv("ANTHROPIC_BASE_URL"), DefaultBaseURL),
-		Model:     firstNonEmpty(os.Getenv("DEV_CODE_MODEL"), os.Getenv("ANTHROPIC_MODEL"), DefaultModel),
-		MaxTokens: DefaultMaxTokens,
-		Workdir:   firstNonEmpty(os.Getenv("DEV_CODE_WORKDIR"), "."),
+		APIKey:         firstNonEmpty(os.Getenv("DEV_CODE_API_KEY"), os.Getenv("ANTHROPIC_API_KEY")),
+		BaseURL:        firstNonEmpty(os.Getenv("DEV_CODE_BASE_URL"), os.Getenv("ANTHROPIC_BASE_URL"), DefaultBaseURL),
+		Model:          firstNonEmpty(os.Getenv("DEV_CODE_MODEL"), os.Getenv("ANTHROPIC_MODEL"), DefaultModel),
+		MaxTokens:      DefaultMaxTokens,
+		Workdir:        firstNonEmpty(os.Getenv("DEV_CODE_WORKDIR"), "."),
+		PermissionMode: firstNonEmpty(os.Getenv("DEV_CODE_PERMISSION"), DefaultPermissionMode),
 	}
 }
 

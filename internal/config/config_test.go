@@ -63,3 +63,15 @@ func TestFromEnv_AnthropicFallback(t *testing.T) {
 		t.Errorf("Model 应兜底,实际 %q", cfg.Model)
 	}
 }
+
+// 行为:PermissionMode 默认 trust,可由 DEV_CODE_PERMISSION 覆盖。
+func TestFromEnv_PermissionMode(t *testing.T) {
+	t.Setenv("DEV_CODE_PERMISSION", "")
+	if cfg := FromEnv(); cfg.PermissionMode != DefaultPermissionMode {
+		t.Errorf("默认应 %q,实际 %q", DefaultPermissionMode, cfg.PermissionMode)
+	}
+	t.Setenv("DEV_CODE_PERMISSION", "ask")
+	if cfg := FromEnv(); cfg.PermissionMode != "ask" {
+		t.Errorf("应被覆盖为 ask,实际 %q", cfg.PermissionMode)
+	}
+}

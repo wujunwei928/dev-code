@@ -10,6 +10,7 @@ import (
 	"github.com/wujunwei928/dev-code/internal/agent"
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/llm/llmtest"
+	"github.com/wujunwei928/dev-code/internal/permission"
 	"github.com/wujunwei928/dev-code/internal/session"
 )
 
@@ -142,5 +143,45 @@ func TestContextCancelExits(t *testing.T) {
 	}
 	if model.Calls() != 0 {
 		t.Errorf("ctx 取消后不应调用模型,实际 %d 次", model.Calls())
+	}
+}
+
+// 行为:/mode 切换权限模式;无参数时显示当前模式。
+func TestModeCommand(t *testing.T) {
+	sess := session.New()
+	gate := permission.NewGate(permission.Trust, nil)
+	a := agent.New(agent.Config{Model: llmtest.NewScriptedModel(llmtest.TextResponse("ok"))})
+	out := &bytes.Buffer{}
+	r := New(Config{
+		Agent:   a,
+		Session: sess,
+		Gate:    gate,
+		In:      strings.NewReader("/mode\n/mode ask\n/exit\n"),
+		Out:     out,
+	})
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	s := out.String()
+	if !strings.Contains(s, "trust") {
+		t.Errorf("/mode 应显示当前模式 trust,实际 %q", s)
+	}
+	if gate.Mode() != permission.Ask {
+		t.Errorf("/mode ask 应切换为 ask,实际 %q", gate.Mode())
+	}
+}
+
+// 行为:未知斜杠命令给出提示,不影响后续输入。
+func TestUnknownSlashCommand(t *testing.T) {
+	sess := session.New()
+	a := agent.New(agent.Config{Model: llmtest.NewScriptedModel(llmtest.TextResponse("ok"))})
+	out := &bytes.Buffer{}
+	r := New(Config{Agent: a, Session: sess, In: strings.NewReader("/bogus\n/exit\n"), Out: out})
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	if !strings.Contains(out.String(), "未知命令") {
+		t.Errorf("未知命令应给出提示,实际 %q", out.String())
 	}
 }

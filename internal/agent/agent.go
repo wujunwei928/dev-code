@@ -12,6 +12,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/wujunwei928/dev-code/internal/llm"
+	"github.com/wujunwei928/dev-code/internal/permission"
 	"github.com/wujunwei928/dev-code/internal/session"
 	"github.com/wujunwei928/dev-code/internal/tool"
 )
@@ -24,15 +25,17 @@ type Agent struct {
 	model    llm.LanguageModel
 	tools    *tool.Registry
 	system   []anthropic.TextBlockParam
+	gate     *permission.Gate
 	maxTurns int
 }
 
 // Config 用于构造 Agent。
 type Config struct {
-	Model    llm.LanguageModel
-	Tools    *tool.Registry // 工具注册表;可为 nil(纯文本模式)
-	System   []anthropic.TextBlockParam
-	MaxTurns int // 单次 Run 最大回合数,<=0 用默认值
+	Model    llm.LanguageModel          // Provider
+	Tools    *tool.Registry             // 工具注册表;可为 nil(纯文本模式)
+	System   []anthropic.TextBlockParam // System Prompt
+	Gate     *permission.Gate           // 权限安全闸;可为 nil(等同 trust)
+	MaxTurns int                        // 单次 Run 最大回合数,<=0 用默认值
 }
 
 // New 构造 Agent。
@@ -45,6 +48,7 @@ func New(cfg Config) *Agent {
 		model:    cfg.Model,
 		tools:    cfg.Tools,
 		system:   cfg.System,
+		gate:     cfg.Gate,
 		maxTurns: max,
 	}
 }
@@ -114,6 +118,10 @@ func (a *Agent) executeOne(ctx context.Context, u anthropic.ToolUseBlock) anthro
 	t, ok := a.tools.Get(u.Name)
 	if !ok {
 		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("未知工具: %s", u.Name)))
+	}
+	// 权限安全闸:危险工具在 ask 模式下需确认;被拒以"用户拒绝"回灌。
+	if !a.gate.Approve(t.IsReadOnly(u.Input), u.Name, u.Input) {
+		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("用户拒绝了工具调用 %s", u.Name)))
 	}
 	res, err := t.Run(ctx, u.Input)
 	if err != nil {
