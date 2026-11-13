@@ -23,6 +23,11 @@ func (s *Session) Append(m anthropic.MessageParam) {
 	s.messages = append(s.messages, m)
 }
 
+// Replace 提交成功压缩的历史，或恢复执行检查点。嵌套数据由调用者保持只读。
+func (s *Session) Replace(messages []anthropic.MessageParam) {
+	s.messages = append([]anthropic.MessageParam(nil), messages...)
+}
+
 // AppendUser 追加一条 user 角色的文本消息(REPL 输入便捷方法)。
 func (s *Session) AppendUser(text string) {
 	s.Append(anthropic.NewUserMessage(anthropic.NewTextBlock(text)))

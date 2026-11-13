@@ -91,3 +91,16 @@ func TestFromEnv_MaxTokens(t *testing.T) {
 		t.Errorf("非法值应回退默认 %d,实际 %d", DefaultMaxTokens, cfg.MaxTokens)
 	}
 }
+
+func TestFromEnv_ContextMaxBytes(t *testing.T) {
+	for _, value := range []string{"", "bad", "0", "-1"} {
+		t.Setenv("DEV_CODE_CONTEXT_MAX_BYTES", value)
+		if got := FromEnv().ContextMaxBytes; got != 100_000 {
+			t.Fatalf("%q 应使用默认预算，实际 %d", value, got)
+		}
+	}
+	t.Setenv("DEV_CODE_CONTEXT_MAX_BYTES", "50000")
+	if got := FromEnv().ContextMaxBytes; got != 50000 {
+		t.Fatalf("预算配置未生效：%d", got)
+	}
+}

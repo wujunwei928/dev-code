@@ -10,6 +10,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/packages/param"
+	"github.com/wujunwei928/dev-code/internal/compact"
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/permission"
 	"github.com/wujunwei928/dev-code/internal/session"
@@ -21,20 +22,22 @@ const defaultMaxTurns = 50
 
 // Agent 是薄 agent loop。
 type Agent struct {
-	model    llm.LanguageModel
-	tools    *tool.Registry
-	system   []anthropic.TextBlockParam
-	gate     *permission.Gate
-	maxTurns int
+	model     llm.LanguageModel
+	tools     *tool.Registry
+	system    []anthropic.TextBlockParam
+	gate      *permission.Gate
+	maxTurns  int
+	compactor *compact.Compactor
 }
 
 // Config 用于构造 Agent。
 type Config struct {
-	Model    llm.LanguageModel          // Provider
-	Tools    *tool.Registry             // 工具注册表;可为 nil(纯文本模式)
-	System   []anthropic.TextBlockParam // System Prompt
-	Gate     *permission.Gate           // 权限安全闸;可为 nil(等同 trust)
-	MaxTurns int                        // 单次 Run 最大模型调用次数,<=0 用默认值
+	Model     llm.LanguageModel          // Provider
+	Tools     *tool.Registry             // 工具注册表;可为 nil(纯文本模式)
+	System    []anthropic.TextBlockParam // System Prompt
+	Gate      *permission.Gate           // 权限安全闸;可为 nil(等同 trust)
+	MaxTurns  int                        // 单次 Run 最大模型调用次数（含摘要与补救）,<=0 用默认值
+	Compactor *compact.Compactor         // 可选；与一个 Session 配套的上下文管理器
 }
 
 // New 构造 Agent。
@@ -44,11 +47,12 @@ func New(cfg Config) *Agent {
 		max = defaultMaxTurns
 	}
 	return &Agent{
-		model:    cfg.Model,
-		tools:    cfg.Tools,
-		system:   cfg.System,
-		gate:     cfg.Gate,
-		maxTurns: max,
+		model:     cfg.Model,
+		tools:     cfg.Tools,
+		system:    cfg.System,
+		gate:      cfg.Gate,
+		maxTurns:  max,
+		compactor: cfg.Compactor,
 	}
 }
 
@@ -58,27 +62,34 @@ func New(cfg Config) *Agent {
 // 失败时仅丢弃尚未形成完整 Tool Use/Tool Result 的历史尾部。
 // 已执行工具及其结果会保留；工具副作用不会回滚，也不会自动重放。
 func (a *Agent) Run(ctx context.Context, sess *session.Session, userInput string, onEvent llm.EventHandler) error {
-	checkpoint := sess.Len()
+	checkpoint := sess.Messages()
 	fail := func(err error) error {
-		sess.Truncate(checkpoint)
+		sess.Replace(checkpoint)
 		return err
 	}
+	stream := a.boundedStream()
 	sess.AppendUser(userInput)
-	for turn := 0; turn < a.maxTurns; turn++ {
+	for {
 		if err := ctx.Err(); err != nil {
 			return fail(err)
 		}
-		call := llm.Call{
-			System:   a.system,
-			Messages: sess.Messages(),
+		call := a.call(sess)
+		if err := a.prepare(ctx, &call, userInput, false, stream, onEvent); err != nil {
+			return fail(err)
 		}
-		if a.tools != nil {
-			call.Tools = a.tools.Definitions()
+		msg, err := stream(ctx, call, onEvent)
+		if err != nil && llm.IsContextLengthExceeded(err) && a.compactor != nil && ctx.Err() == nil {
+			// 只重试请求；已经执行的 Tool 不会再次进入执行入口。
+			if compactErr := a.prepare(ctx, &call, userInput, true, stream, onEvent); compactErr != nil {
+				return fail(compactErr)
+			}
+			msg, err = stream(ctx, call, onEvent)
 		}
-		msg, err := a.model.Stream(ctx, call, onEvent)
 		if err != nil {
 			return fail(err)
 		}
+		// 先成功获得响应，再提交压缩历史；失败仍能恢复到原始检查点。
+		sess.Replace(call.Messages)
 		sess.Append(msg.ToParam())
 
 		// 续跑判据:本次模型响应出现 tool_use 即续跑,否则 Turn 结束。
@@ -90,12 +101,76 @@ func (a *Agent) Run(ctx context.Context, sess *session.Session, userInput string
 			return nil
 		}
 		sess.Append(anthropic.NewUserMessage(a.executeTools(ctx, uses)...))
-		checkpoint = sess.Len()
+		checkpoint = sess.Messages()
 		if err := ctx.Err(); err != nil {
 			return fail(err)
 		}
 	}
-	return fail(fmt.Errorf("agent: 超过模型调用次数上限 %d,可能陷入循环", a.maxTurns))
+}
+
+type streamFunc func(context.Context, llm.Call, llm.EventHandler) (anthropic.Message, error)
+
+// boundedStream 同时约束正常请求、摘要和超限补救的总调用次数。
+func (a *Agent) boundedStream() streamFunc {
+	calls := 0
+	return func(ctx context.Context, call llm.Call, onEvent llm.EventHandler) (anthropic.Message, error) {
+		if err := ctx.Err(); err != nil {
+			return anthropic.Message{}, err
+		}
+		if calls >= a.maxTurns {
+			return anthropic.Message{}, fmt.Errorf("agent: 超过模型调用次数上限 %d,可能陷入循环", a.maxTurns)
+		}
+		calls++
+		return a.model.Stream(ctx, call, onEvent)
+	}
+}
+
+func (a *Agent) call(sess *session.Session) llm.Call {
+	call := llm.Call{System: a.system, Messages: sess.Messages()}
+	if a.tools != nil {
+		call.Tools = a.tools.Definitions()
+	}
+	return call
+}
+
+func (a *Agent) prepare(ctx context.Context, call *llm.Call, request string, force bool, stream streamFunc, onEvent llm.EventHandler) error {
+	if a.compactor == nil {
+		return nil
+	}
+	messages, err := a.compactor.Prepare(ctx, *call, request, force, func(ctx context.Context, summary llm.Call) (anthropic.Message, error) {
+		if onEvent != nil {
+			onEvent(llm.Event{Type: llm.EventStatus, TextDelta: "\n(正在生成上下文摘要…)\n"})
+		}
+		return stream(ctx, summary, nil)
+	})
+	if err == nil {
+		call.Messages = messages
+	}
+	return err
+}
+
+// Compact 在空闲时手动压缩；只有全部成功且未取消时才替换 Session。
+func (a *Agent) Compact(ctx context.Context, sess *session.Session, onEvent llm.EventHandler) error {
+	if a.compactor == nil {
+		return fmt.Errorf("未启用上下文管理")
+	}
+	call := a.call(sess)
+	request := ""
+	for i := len(call.Messages) - 1; i >= 0; i-- {
+		message := call.Messages[i]
+		if message.Role == "user" && len(message.Content) == 1 && message.Content[0].OfText != nil {
+			request = message.Content[0].OfText.Text
+			break
+		}
+	}
+	if err := a.prepare(ctx, &call, request, true, a.boundedStream(), onEvent); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sess.Replace(call.Messages)
+	return nil
 }
 
 // extractToolUses 从 assistant 消息中提取所有 tool_use 块。

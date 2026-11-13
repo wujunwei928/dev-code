@@ -20,6 +20,8 @@ func IsContextLengthExceeded(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "context length") ||
+		strings.Contains(msg, "prompt_too_long") ||
+		strings.Contains(msg, "prompt is too long") ||
 		strings.Contains(msg, "context_length_exceeded") ||
 		strings.Contains(msg, "too many input tokens") ||
 		strings.Contains(msg, "maximum context length")

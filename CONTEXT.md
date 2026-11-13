@@ -44,6 +44,14 @@ _Avoid_: 缓存点、cache point
 
 ## 提示词与上下文
 
+**Context Compaction（上下文压缩）**：
+在同一个 Session 内精简后续模型调用所需的 Message 历史，使长会话中的当前任务能够继续。
+_Avoid_: 新开会话、长期记忆
+
+**Context Archive（上下文归档）**：
+压缩前保存在本地的 Message 历史或 Tool Result 原文，供当前任务按需回查。
+_Avoid_: 会话恢复、长期记忆
+
 **System Prompt（系统提示词）**：
 定义 agent 角色、能力与守则的固定指令，在每次调用前缀于消息。
 _Avoid_: 提示模板、prompt template

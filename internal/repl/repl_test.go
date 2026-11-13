@@ -15,6 +15,7 @@ import (
 
 	anthropic "github.com/anthropics/anthropic-sdk-go"
 	"github.com/wujunwei928/dev-code/internal/agent"
+	"github.com/wujunwei928/dev-code/internal/compact"
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/llm/llmtest"
 	"github.com/wujunwei928/dev-code/internal/permission"
@@ -256,6 +257,67 @@ func TestContextLengthExceededHint(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "上下文") {
 		t.Errorf("超限应提示上下文超限,实际 %q", out.String())
+	}
+}
+
+func seedCompactHistory(sess *session.Session) {
+	for range 10 {
+		sess.AppendUser("保留现有修改")
+		sess.Append(anthropic.NewAssistantMessage(anthropic.NewTextBlock(strings.Repeat("已完成的事实 ", 100))))
+	}
+}
+
+func TestCompactCommandContinuesSameSession(t *testing.T) {
+	sess := session.New()
+	seedCompactHistory(sess)
+	model := llmtest.NewScriptedModel(llmtest.TextResponse("保留修改，继续验证"), llmtest.TextResponse("继续成功"))
+	a := agent.New(agent.Config{Model: model, Compactor: compact.New(t.TempDir(), compact.DefaultMaxBytes)})
+	out := &bytes.Buffer{}
+	r := New(Config{Agent: a, Session: sess, In: NewInput(strings.NewReader("/compact\n继续验证\n/exit\n")), Out: out})
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(sess.Messages())
+	if strings.Contains(string(data), "/compact") || !strings.Contains(string(data), "reference-only") || !strings.Contains(out.String(), "继续成功") || model.Calls() != 2 {
+		t.Fatalf("手动压缩未在原 Session 继续：%s", out.String())
+	}
+	if strings.Contains(out.String(), "保留修改，继续验证") {
+		t.Fatal("不应将摘要流式输出为模型回复")
+	}
+}
+
+func TestInterruptCompactPreservesHistory(t *testing.T) {
+	sess := session.New()
+	seedCompactHistory(sess)
+	original, _ := json.Marshal(sess.Messages())
+	m := &blockingModel{ready: make(chan struct{})}
+	a := agent.New(agent.Config{Model: m, Compactor: compact.New(t.TempDir(), compact.DefaultMaxBytes)})
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	out := &bytes.Buffer{}
+	r := New(Config{Agent: a, Session: sess, In: NewInput(reader), Out: out})
+	done := make(chan error, 1)
+	go func() { done <- r.Run(context.Background()) }()
+	go func() { _, _ = writer.Write([]byte("/compact\n")) }()
+	select {
+	case <-m.ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("压缩摘要未开始")
+	}
+	r.InterruptCurrentTurn()
+	go func() { _, _ = writer.Write([]byte("/exit\n")) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("取消压缩没有返回提示符")
+	}
+	after, _ := json.Marshal(sess.Messages())
+	if !bytes.Equal(original, after) || !strings.Contains(out.String(), "已中断") {
+		t.Fatal("取消压缩修改了历史或未报告中断")
 	}
 }
 

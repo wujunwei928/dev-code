@@ -62,3 +62,5 @@ tmp/
 # ===== 项目本地数据 =====
 # 本地 issue tracker（见 docs/agents/issue-tracker.md），不上传远端
 .scratch/
+# 上下文原文包含源码与命令日志，只保存在本地。
+.devcode/context/

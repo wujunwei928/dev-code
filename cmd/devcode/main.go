@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/wujunwei928/dev-code/internal/agent"
+	"github.com/wujunwei928/dev-code/internal/compact"
 	"github.com/wujunwei928/dev-code/internal/config"
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/permission"
@@ -45,7 +46,10 @@ func main() {
 		tool.NewBash(cfg.Workdir),
 		tool.NewGrep(cfg.Workdir),
 	)
-	ag := agent.New(agent.Config{Model: model, Tools: tools, System: system, Gate: gate})
+	ag := agent.New(agent.Config{
+		Model: model, Tools: tools, System: system, Gate: gate,
+		Compactor: compact.New(cfg.Workdir, cfg.ContextMaxBytes),
+	})
 	sess := session.New()
 
 	// SIGTERM 触发 ctx 取消退出程序;SIGINT 交由 REPL 处理(中断当前回合回提示符)。

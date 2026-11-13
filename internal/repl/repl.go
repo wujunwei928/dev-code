@@ -1,5 +1,5 @@
 // Package repl 实现终端交互层:读取用户输入、驱动 agent 完成一个回合、流式渲染输出,
-// 并处理斜杠命令(/mode 切换权限、/exit 退出)。每个回合运行在独立的 turnCtx 中,
+// 并处理斜杠命令(/mode 切换权限、/compact 压缩上下文、/exit 退出)。每个回合运行在独立的 turnCtx 中,
 // 可被 SIGINT 中断并回到提示符。后续可在此层套 TUI,不动 agent 核心。
 package repl
 
@@ -96,7 +96,7 @@ func (r *REPL) Run(ctx context.Context) error {
 		if isExitCommand(line) {
 			return nil
 		}
-		if r.handleSlashCommand(line) {
+		if line != "/compact" && r.handleSlashCommand(line) {
 			continue
 		}
 		if err := r.handleTurn(ctx, line); err != nil {
@@ -109,7 +109,7 @@ func (r *REPL) Run(ctx context.Context) error {
 				continue
 			}
 			if llm.IsContextLengthExceeded(err) {
-				fmt.Fprintln(r.out, "\n⚠ 会话过长,超出模型上下文上限;请新开会话(MVP 不自动压缩)")
+				fmt.Fprintln(r.out, "\n⚠ 模型仍拒绝当前上下文；请缩小输入，或调整 DEV_CODE_CONTEXT_MAX_BYTES 后重试")
 				continue
 			}
 			// 已执行工具的记录由 agent 保留；REPL 打印错误后回到提示符。
@@ -128,7 +128,7 @@ func (r *REPL) handleSlashCommand(line string) bool {
 	case "/mode":
 		r.handleMode(parts)
 	default:
-		fmt.Fprintf(r.out, "未知命令 %q(可用: /mode, /exit)\n", parts[0])
+		fmt.Fprintf(r.out, "未知命令 %q(可用: /mode, /compact, /exit)\n", parts[0])
 	}
 	return true
 }
@@ -158,11 +158,19 @@ func (r *REPL) handleTurn(ctx context.Context, input string) error {
 	defer cancel()
 	r.setCurrentCancel(cancel)
 	defer r.setCurrentCancel(nil)
-	if err := r.agent.Run(turnCtx, r.session, input, func(e llm.Event) {
-		if e.Type == llm.EventTextDelta {
+	onEvent := func(e llm.Event) {
+		if e.Type == llm.EventTextDelta || e.Type == llm.EventStatus {
 			fmt.Fprint(r.out, e.TextDelta)
 		}
-	}); err != nil {
+	}
+	if input == "/compact" {
+		if err := r.agent.Compact(turnCtx, r.session, onEvent); err != nil {
+			return err
+		}
+		fmt.Fprintln(r.out, "(上下文整理完成)")
+		return nil
+	}
+	if err := r.agent.Run(turnCtx, r.session, input, onEvent); err != nil {
 		return err
 	}
 	fmt.Fprintln(r.out)

@@ -25,11 +25,10 @@ type LanguageModel interface {
 // EventHandler 处理模型流式事件。
 type EventHandler func(Event)
 
-// Event 是 LanguageModel 向外推送的流式事件。当前仅含文本增量;
-// 后续可按需扩展(如工具调用开始/结束)。
+// Event 承载模型文本增量或 Agent 运行时状态提示。
 type Event struct {
 	Type      EventType
-	TextDelta string // 当 Type == EventTextDelta 时为文本增量
+	TextDelta string // 文本增量或运行时提示；状态提示不写入 Session
 }
 
 // EventType 标识流式事件种类。
@@ -38,6 +37,8 @@ type EventType string
 const (
 	// EventTextDelta 文本增量事件。
 	EventTextDelta EventType = "text_delta"
+	// EventStatus 是运行时状态提示，不是模型生成的文本。
+	EventStatus EventType = "status"
 )
 
 // Call 是一次模型调用请求(Anthropic Messages 格式)。

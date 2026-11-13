@@ -7,6 +7,8 @@ package config
 import (
 	"os"
 	"strconv"
+
+	"github.com/wujunwei928/dev-code/internal/compact"
 )
 
 // 内置默认值:默认指向 GLM(智谱 BigModel)的 Claude 兼容端点。
@@ -19,12 +21,13 @@ const (
 
 // Config 是 dev-code 的运行配置。
 type Config struct {
-	APIKey         string // Provider 鉴权密钥
-	BaseURL        string // Claude 兼容端点
-	Model          string // 模型名
-	MaxTokens      int64  // 单次生成最大 token 数
-	Workdir        string // agent 工作目录(读写文件、执行命令的根)
-	PermissionMode string // 权限模式:trust | ask
+	APIKey          string // Provider 鉴权密钥
+	BaseURL         string // Claude 兼容端点
+	Model           string // 模型名
+	MaxTokens       int64  // 单次生成最大 token 数
+	Workdir         string // agent 工作目录(读写文件、执行命令的根)
+	PermissionMode  string // 权限模式:trust | ask
+	ContextMaxBytes int    // 包含 system/tools/messages 的输入字节预算，非 token 上限
 }
 
 // FromEnv 从环境变量构造配置。
@@ -33,16 +36,24 @@ type Config struct {
 // DEV_CODE_BASE_URL > ANTHROPIC_BASE_URL > 默认 GLM 端点;
 // DEV_CODE_MODEL > ANTHROPIC_MODEL > 默认 glm-4.6;
 // DEV_CODE_WORKDIR > 当前目录 ".";
-// DEV_CODE_PERMISSION > 默认 trust。
+// DEV_CODE_PERMISSION > 默认 trust；DEV_CODE_CONTEXT_MAX_BYTES > 默认 100000 字节。
 func FromEnv() Config {
 	return Config{
-		APIKey:         firstNonEmpty(os.Getenv("DEV_CODE_API_KEY"), os.Getenv("ANTHROPIC_API_KEY")),
-		BaseURL:        firstNonEmpty(os.Getenv("DEV_CODE_BASE_URL"), os.Getenv("ANTHROPIC_BASE_URL"), DefaultBaseURL),
-		Model:          firstNonEmpty(os.Getenv("DEV_CODE_MODEL"), os.Getenv("ANTHROPIC_MODEL"), DefaultModel),
-		MaxTokens:      maxTokensFromEnv(),
-		Workdir:        firstNonEmpty(os.Getenv("DEV_CODE_WORKDIR"), "."),
-		PermissionMode: firstNonEmpty(os.Getenv("DEV_CODE_PERMISSION"), DefaultPermissionMode),
+		APIKey:          firstNonEmpty(os.Getenv("DEV_CODE_API_KEY"), os.Getenv("ANTHROPIC_API_KEY")),
+		BaseURL:         firstNonEmpty(os.Getenv("DEV_CODE_BASE_URL"), os.Getenv("ANTHROPIC_BASE_URL"), DefaultBaseURL),
+		Model:           firstNonEmpty(os.Getenv("DEV_CODE_MODEL"), os.Getenv("ANTHROPIC_MODEL"), DefaultModel),
+		MaxTokens:       maxTokensFromEnv(),
+		Workdir:         firstNonEmpty(os.Getenv("DEV_CODE_WORKDIR"), "."),
+		PermissionMode:  firstNonEmpty(os.Getenv("DEV_CODE_PERMISSION"), DefaultPermissionMode),
+		ContextMaxBytes: contextMaxBytesFromEnv(),
 	}
+}
+
+func contextMaxBytesFromEnv() int {
+	if n, err := strconv.Atoi(os.Getenv("DEV_CODE_CONTEXT_MAX_BYTES")); err == nil && n > 0 {
+		return n
+	}
+	return compact.DefaultMaxBytes
 }
 
 // firstNonEmpty 返回第一个非空字符串;全空则返回空串。
