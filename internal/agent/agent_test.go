@@ -122,7 +122,7 @@ func TestRun_UnknownToolFedBack(t *testing.T) {
 	}
 }
 
-// 行为:持续 tool_use 不收敛时,达到最大回合数报错(防失控循环)。
+// 行为:持续 tool_use 不收敛时,达到模型调用次数上限报错(防失控循环)。
 func TestRun_MaxTurnsGuard(t *testing.T) {
 	sess := session.New()
 	responses := make([]llmtest.Response, 0, 60)
@@ -134,10 +134,10 @@ func TestRun_MaxTurnsGuard(t *testing.T) {
 
 	err := a.Run(context.Background(), sess, "x", nil)
 	if err == nil {
-		t.Fatal("应因超出最大回合数报错")
+		t.Fatal("应因超出模型调用次数上限报错")
 	}
-	if !strings.Contains(err.Error(), "最大回合") {
-		t.Errorf("错误应提及最大回合数,实际 %v", err)
+	if !strings.Contains(err.Error(), "模型调用次数上限") {
+		t.Errorf("错误应提及模型调用次数上限,实际 %v", err)
 	}
 }
 
@@ -154,7 +154,7 @@ func TestRun_ContextCancel(t *testing.T) {
 	}
 }
 
-// 行为:模型调用失败时回滚本次回合,历史回到调用前;后续可干净重试。
+// 行为:首次模型调用失败、尚无工具执行记录时,历史回到调用前;后续可干净重试。
 func TestRun_StreamErrorRollsBack(t *testing.T) {
 	sess := session.New()
 	model := llmtest.NewScriptedModel(
@@ -227,7 +227,7 @@ func TestRun_AskGateApprovesReadOnlyDeniesDanger(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "f.txt"), []byte("内容"), 0o644)
 
 	confirmCalls := 0
-	gate := permission.NewGate(permission.Ask, permission.AskeeFunc(func(name string, _ json.RawMessage) bool {
+	gate := permission.NewGate(permission.Ask, permission.AskeeFunc(func(_ context.Context, name string, _ json.RawMessage) bool {
 		confirmCalls++
 		return false // 一律拒绝危险工具
 	}))

@@ -4,7 +4,6 @@
 package repl
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -25,7 +24,7 @@ type REPL struct {
 	agent   *agent.Agent
 	session *session.Session
 	gate    *permission.Gate
-	in      *bufio.Reader
+	in      *Input
 	out     io.Writer
 	prompt  string
 
@@ -38,7 +37,7 @@ type Config struct {
 	Agent   *agent.Agent // agent loop(持有 model + tools + system)
 	Session *session.Session
 	Gate    *permission.Gate // 用于 /mode 切换;可为 nil
-	In      io.Reader        // 用户输入流
+	In      *Input           // 与权限确认共享的输入
 	Out     io.Writer        // 输出流
 	Prompt  string           // 提示符,留空用 "> "
 }
@@ -48,12 +47,7 @@ func New(cfg Config) *REPL {
 	if cfg.Prompt == "" {
 		cfg.Prompt = "> "
 	}
-	// 若传入的已是 *bufio.Reader(如与终端 askee 共享 stdin),直接复用避免双重缓冲。
-	in, ok := cfg.In.(*bufio.Reader)
-	if !ok {
-		in = bufio.NewReader(cfg.In)
-	}
-	return &REPL{agent: cfg.Agent, session: cfg.Session, gate: cfg.Gate, in: in, out: cfg.Out, prompt: cfg.Prompt}
+	return &REPL{agent: cfg.Agent, session: cfg.Session, gate: cfg.Gate, in: cfg.In, out: cfg.Out, prompt: cfg.Prompt}
 }
 
 // Run 运行 REPL 主循环。
@@ -61,14 +55,20 @@ func New(cfg Config) *REPL {
 func (r *REPL) Run(ctx context.Context) error {
 	ctx, cancelProgram := context.WithCancel(ctx)
 	defer cancelProgram()
+	defer r.in.Close()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
 	defer signal.Stop(sigCh)
 	go func() {
-		for range sigCh {
-			if !r.InterruptCurrentTurn() {
-				cancelProgram() // 空闲时 Ctrl+C 退出
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sigCh:
+				if !r.InterruptCurrentTurn() {
+					cancelProgram() // 空闲时 Ctrl+C 退出
+				}
 			}
 		}
 	}()
@@ -78,7 +78,7 @@ func (r *REPL) Run(ctx context.Context) error {
 			return err
 		}
 		fmt.Fprint(r.out, r.prompt)
-		line, err := r.readLine(ctx)
+		line, err := r.in.ReadLine(ctx)
 		if err == io.EOF {
 			fmt.Fprintln(r.out)
 			return nil
@@ -112,7 +112,7 @@ func (r *REPL) Run(ctx context.Context) error {
 				fmt.Fprintln(r.out, "\n⚠ 会话过长,超出模型上下文上限;请新开会话(MVP 不自动压缩)")
 				continue
 			}
-			// 其余失败由 agent 回滚历史;REPL 仅打印错误,回到提示符。
+			// 已执行工具的记录由 agent 保留；REPL 打印错误后回到提示符。
 			fmt.Fprintf(r.out, "⚠ %v\n", err)
 		}
 	}
@@ -155,6 +155,7 @@ func (r *REPL) handleMode(parts []string) {
 // handleTurn 在独立 turnCtx 中驱动 agent;turnCtx 可被 InterruptCurrentTurn 取消。
 func (r *REPL) handleTurn(ctx context.Context, input string) error {
 	turnCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	r.setCurrentCancel(cancel)
 	defer r.setCurrentCancel(nil)
 	if err := r.agent.Run(turnCtx, r.session, input, func(e llm.Event) {
@@ -183,33 +184,6 @@ func (r *REPL) InterruptCurrentTurn() bool {
 		return true
 	}
 	return false
-}
-
-// readLine 读取一行输入并响应 ctx(空闲时 SIGINT 经 cancelProgram 取消 ctx 使其返回)。
-// 注:ctx 取消时读取 goroutine 仍会阻塞在底层 Read 上直至输入到达或流关闭(MVP 接受)。
-func (r *REPL) readLine(ctx context.Context) (string, error) {
-	type result struct {
-		line string
-		err  error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		line, err := r.in.ReadString('\n')
-		ch <- result{line, err}
-	}()
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case res := <-ch:
-		line := strings.TrimRight(res.line, "\r\n")
-		if res.err == nil {
-			return line, nil
-		}
-		if res.err == io.EOF && line != "" {
-			return line, nil
-		}
-		return "", res.err
-	}
 }
 
 // isExitCommand 报告输入是否为退出命令。

@@ -9,7 +9,7 @@
 _Avoid_: 助手(assistant)、机器人(bot)、AI
 
 **Turn（回合）**：
-agent loop 的一个完整循环——调用模型、收集工具调用、执行工具、回灌结果。判据："出现 Tool Use 即续跑，无 Tool Use 即回合结束"。
+一次用户输入引发的完整执行，可包含多次模型调用与工具执行，直到结束、失败或中断。出现 Tool Use 时继续执行，无 Tool Use 时正常结束。
 _Avoid_: 轮次、迭代(iteration)、循环(loop)
 
 **Tool（工具）**：
@@ -35,7 +35,7 @@ _Avoid_: 片段、part（仅在指 SDK 具体类型时使用）
 _Avoid_: tool call（口语可用，文档与代码统一用 Tool Use）
 
 **Tool Result**：
-工具执行后回灌给模型的结果，按 tool_use_id 与对应的 Tool Use 配对。
+对应一次 Tool Use 的反馈，描述执行结果、拒绝或取消状态，按 tool_use_id 与该请求配对。
 _Avoid_: 工具输出、tool output
 
 **Cache Breakpoint**：

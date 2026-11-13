@@ -35,7 +35,10 @@ func (*EditTool) InputSchema() json.RawMessage { return SchemaFrom(EditInput{}) 
 
 func (*EditTool) IsReadOnly(json.RawMessage) bool { return false }
 
-func (t *EditTool) Run(_ context.Context, params json.RawMessage) (Result, error) {
+func (t *EditTool) Run(ctx context.Context, params json.RawMessage) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	var in EditInput
 	if err := json.Unmarshal(params, &in); err != nil {
 		return ErrorResult(fmt.Sprintf("参数解析失败: %v", err)), nil
@@ -65,6 +68,9 @@ func (t *EditTool) Run(_ context.Context, params json.RawMessage) (Result, error
 	}
 
 	newContent := strings.Replace(content, in.OldString, in.NewString, 1)
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	if err := os.WriteFile(path, []byte(newContent), 0o644); err != nil {
 		return ErrorResult(fmt.Sprintf("无法写入文件 %q: %v", in.Path, err)), nil
 	}

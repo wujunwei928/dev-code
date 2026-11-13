@@ -5,7 +5,10 @@
 // 经 Askee 向用户确认,被拒则以"用户拒绝"作为 Tool Result 回灌给 Agent。
 package permission
 
-import "encoding/json"
+import (
+	"context"
+	"encoding/json"
+)
 
 // Mode 是权限模式。
 type Mode string
@@ -17,14 +20,16 @@ const (
 
 // Askee 在 ask 模式下向用户确认一次危险工具调用,返回是否允许执行。
 type Askee interface {
-	Confirm(toolName string, params json.RawMessage) bool
+	Confirm(ctx context.Context, toolName string, params json.RawMessage) bool
 }
 
 // AskeeFunc 是 Askee 的函数适配,便于测试注入自动 yes/no。
-type AskeeFunc func(toolName string, params json.RawMessage) bool
+type AskeeFunc func(ctx context.Context, toolName string, params json.RawMessage) bool
 
 // Confirm 实现 Askee。
-func (f AskeeFunc) Confirm(name string, params json.RawMessage) bool { return f(name, params) }
+func (f AskeeFunc) Confirm(ctx context.Context, name string, params json.RawMessage) bool {
+	return f(ctx, name, params)
+}
 
 // Gate 是权限安全闸。
 type Gate struct {
@@ -57,7 +62,10 @@ func (g *Gate) SetMode(m Mode) {
 //   - nil gate 或 trust 模式:放行;
 //   - ask 模式 + 只读工具:放行;
 //   - ask 模式 + 危险工具:询问 askee;无 askee 时默认拒绝(安全)。
-func (g *Gate) Approve(isReadOnly bool, name string, params json.RawMessage) bool {
+func (g *Gate) Approve(ctx context.Context, isReadOnly bool, name string, params json.RawMessage) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if g == nil || g.mode == Trust {
 		return true
 	}
@@ -67,5 +75,6 @@ func (g *Gate) Approve(isReadOnly bool, name string, params json.RawMessage) boo
 	if g.askee == nil {
 		return false
 	}
-	return g.askee.Confirm(name, params)
+	approved := g.askee.Confirm(ctx, name, params)
+	return approved && ctx.Err() == nil
 }

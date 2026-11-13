@@ -28,7 +28,7 @@ func (s *Session) AppendUser(text string) {
 	s.Append(anthropic.NewUserMessage(anthropic.NewTextBlock(text)))
 }
 
-// Messages 返回历史消息的独立 slice(顺序与追加顺序一致,user/assistant 交替)。
+// Messages 返回历史消息的独立 slice(顺序与追加顺序一致)。
 // 返回 slice 与内部历史相互独立;但其元素的嵌套数据共享底层,调用方应视为只读视图。
 func (s *Session) Messages() []anthropic.MessageParam {
 	out := make([]anthropic.MessageParam, len(s.messages))
@@ -41,7 +41,7 @@ func (s *Session) Len() int {
 	return len(s.messages)
 }
 
-// Truncate 截断历史至前 n 条(n 越界按边界处理)。用于回滚未完成的回合。
+// Truncate 截断历史至前 n 条(n 越界按边界处理)。用于丢弃尚未完成的消息尾部。
 func (s *Session) Truncate(n int) {
 	if n < 0 {
 		n = 0

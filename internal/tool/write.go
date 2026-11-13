@@ -34,7 +34,10 @@ func (*WriteTool) InputSchema() json.RawMessage { return SchemaFrom(WriteInput{}
 
 func (*WriteTool) IsReadOnly(json.RawMessage) bool { return false }
 
-func (t *WriteTool) Run(_ context.Context, params json.RawMessage) (Result, error) {
+func (t *WriteTool) Run(ctx context.Context, params json.RawMessage) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	var in WriteInput
 	if err := json.Unmarshal(params, &in); err != nil {
 		return ErrorResult(fmt.Sprintf("参数解析失败: %v", err)), nil
@@ -43,10 +46,16 @@ func (t *WriteTool) Run(_ context.Context, params json.RawMessage) (Result, erro
 		return ErrorResult("path 不能为空"), nil
 	}
 	path := resolvePath(t.workdir, in.Path)
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	if dir := filepath.Dir(path); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return ErrorResult(fmt.Sprintf("无法创建目录: %v", err)), nil
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
 	if err := os.WriteFile(path, []byte(in.Content), 0o644); err != nil {
 		return ErrorResult(fmt.Sprintf("无法写入文件 %q: %v", in.Path, err)), nil

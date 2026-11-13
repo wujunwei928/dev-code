@@ -3,8 +3,11 @@ package repl
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	"github.com/wujunwei928/dev-code/internal/llm/llmtest"
 	"github.com/wujunwei928/dev-code/internal/permission"
 	"github.com/wujunwei928/dev-code/internal/session"
+	"github.com/wujunwei928/dev-code/internal/tool"
 )
 
 // newTestREPL 构造一个用 fake model(无工具)驱动 agent 的 REPL,返回它和输出缓冲。
@@ -26,7 +30,7 @@ func newTestREPL(model llm.LanguageModel, sess *session.Session, input string) (
 	r := New(Config{
 		Agent:   a,
 		Session: sess,
-		In:      strings.NewReader(input),
+		In:      NewInput(strings.NewReader(input)),
 		Out:     out,
 	})
 	return r, out
@@ -160,7 +164,7 @@ func TestModeCommand(t *testing.T) {
 		Agent:   a,
 		Session: sess,
 		Gate:    gate,
-		In:      strings.NewReader("/mode\n/mode ask\n/exit\n"),
+		In:      NewInput(strings.NewReader("/mode\n/mode ask\n/exit\n")),
 		Out:     out,
 	})
 
@@ -181,7 +185,7 @@ func TestUnknownSlashCommand(t *testing.T) {
 	sess := session.New()
 	a := agent.New(agent.Config{Model: llmtest.NewScriptedModel(llmtest.TextResponse("ok"))})
 	out := &bytes.Buffer{}
-	r := New(Config{Agent: a, Session: sess, In: strings.NewReader("/bogus\n/exit\n"), Out: out})
+	r := New(Config{Agent: a, Session: sess, In: NewInput(strings.NewReader("/bogus\n/exit\n")), Out: out})
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run 报错: %v", err)
 	}
@@ -209,7 +213,7 @@ func TestInterruptTurnReturnsToPrompt(t *testing.T) {
 	a := agent.New(agent.Config{Model: m})
 	out := &bytes.Buffer{}
 	inR, inW := io.Pipe()
-	r := New(Config{Agent: a, Session: sess, In: inR, Out: out})
+	r := New(Config{Agent: a, Session: sess, In: NewInput(inR), Out: out})
 
 	done := make(chan error, 1)
 	go func() { done <- r.Run(context.Background()) }()
@@ -245,12 +249,62 @@ func TestContextLengthExceededHint(t *testing.T) {
 	)
 	a := agent.New(agent.Config{Model: model})
 	out := &bytes.Buffer{}
-	r := New(Config{Agent: a, Session: sess, In: strings.NewReader("hi\n/exit\n"), Out: out})
+	r := New(Config{Agent: a, Session: sess, In: NewInput(strings.NewReader("hi\n/exit\n")), Out: out})
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run 报错: %v", err)
 	}
 	if !strings.Contains(out.String(), "上下文") {
 		t.Errorf("超限应提示上下文超限,实际 %q", out.String())
+	}
+}
+
+func TestInterruptApprovalKeepsHistoryAndReturnsToInput(t *testing.T) {
+	dir := t.TempDir()
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	in := NewInput(reader)
+	ready := make(chan struct{})
+	gate := permission.NewGate(permission.Ask, permission.AskeeFunc(func(ctx context.Context, _ string, _ json.RawMessage) bool {
+		close(ready)
+		line, err := in.ReadLine(ctx)
+		return err == nil && line == "yes"
+	}))
+	model := llmtest.NewScriptedModel(llmtest.ToolUseResponse("write", "Write", map[string]any{"path": "unexpected.txt", "content": "bad"}))
+	a := agent.New(agent.Config{Model: model, Tools: tool.NewRegistry(tool.NewWrite(dir)), Gate: gate})
+	sess := session.New()
+	out := &bytes.Buffer{}
+	r := New(Config{Agent: a, Session: sess, Gate: gate, In: in, Out: out})
+	done := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() { done <- r.Run(ctx) }()
+	go func() { _, _ = io.WriteString(writer, "write\n") }()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("approval did not start")
+	}
+	if !r.InterruptCurrentTurn() {
+		t.Fatal("approval should be in an active Turn")
+	}
+	go func() { _, _ = io.WriteString(writer, "/exit\n") }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("REPL did not recover from cancelled approval: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("cancelled approval stole the next input")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "unexpected.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled approval wrote a file: %v", err)
+	}
+	if sess.Len() != 3 || !sess.Messages()[2].Content[0].OfToolResult.IsError.Value {
+		t.Fatal("cancelled Tool Use and its error result must remain in history")
+	}
+	if model.Calls() != 1 || !strings.Contains(out.String(), "已中断") {
+		t.Fatal("interruption must stop the Turn and return to the prompt")
 	}
 }

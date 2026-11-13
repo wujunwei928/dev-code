@@ -6,10 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -20,7 +18,7 @@ const (
 
 // BashInput 是 Bash 工具的输入参数。
 type BashInput struct {
-	Command string `json:"command" jsonschema:"description=要执行的 shell 命令(通过 sh -c 执行),required"`
+	Command string `json:"command" jsonschema:"description=要执行的 shell 命令(Windows 使用 PowerShell,其他平台使用 sh),required"`
 	Timeout *int   `json:"timeout,omitempty" jsonschema:"description=超时秒数;默认 120"`
 }
 
@@ -37,7 +35,7 @@ func NewBash(workdir string) *BashTool {
 func (*BashTool) Name() string { return "Bash" }
 
 func (*BashTool) Description() string {
-	return "在工作目录执行 shell 命令,返回 stdout/stderr/exit code。命令失败(非零 exit)标记为错误以便 Agent 自愈;超时与超长输出有保护。"
+	return "在工作目录执行 " + shellName + " 命令,返回 stdout/stderr/exit code。命令失败(非零 exit)标记为错误;支持超时与取消。"
 }
 
 func (*BashTool) InputSchema() json.RawMessage { return SchemaFrom(BashInput{}) }
@@ -59,18 +57,9 @@ func (t *BashTool) Run(ctx context.Context, params json.RawMessage) (Result, err
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, "sh", "-c", in.Command)
+	cmd := shellCommand(runCtx, in.Command)
 	if t.workdir != "" {
 		cmd.Dir = t.workdir
-	}
-	// 进程组隔离:ctx 取消时杀整个进程组(sh 及其子孙),避免孤儿进程与 cmd.Run 阻塞
-	// 到最长孙进程结束(否则 REPL 的"中断当前回合"会被长命令卡死)。
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return os.ErrProcessDone
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

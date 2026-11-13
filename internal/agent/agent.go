@@ -1,8 +1,7 @@
 // Package agent 实现薄 agent loop。
 //
-// 一个 Turn = 调模型 → 收集 assistant 消息中的 Tool Use → 执行工具 → 把每个
-// Tool Result 按 tool_use_id 配对、组装成 user 消息回灌 → 再调模型。续跑判据:
-// 本 Turn 累积到任何 tool_use 即续跑;无 tool_use 即 Turn 结束(不依赖 stop_reason)。
+// 一个 Turn 从一次用户输入开始，可包含多次模型调用和工具执行。
+// 出现 Tool Use 即执行工具、按 tool_use_id 配对回灌并续跑；无 Tool Use 时结束。
 package agent
 
 import (
@@ -35,7 +34,7 @@ type Config struct {
 	Tools    *tool.Registry             // 工具注册表;可为 nil(纯文本模式)
 	System   []anthropic.TextBlockParam // System Prompt
 	Gate     *permission.Gate           // 权限安全闸;可为 nil(等同 trust)
-	MaxTurns int                        // 单次 Run 最大回合数,<=0 用默认值
+	MaxTurns int                        // 单次 Run 最大模型调用次数,<=0 用默认值
 }
 
 // New 构造 Agent。
@@ -53,17 +52,21 @@ func New(cfg Config) *Agent {
 	}
 }
 
-// Run 执行一个 Turn:处理 userInput,自主调用工具直到无 tool_use、达到回合上限或 ctx 取消。
+// Run 执行一个 Turn:处理 userInput,自主调用工具直到无 tool_use、达到模型调用上限或 ctx 取消。
 // onEvent 透传模型流式事件(文本增量等),可为 nil。
 //
-// 失败(模型错误、ctx 取消、回合超限)时回滚历史到调用前状态,使调用方可干净重试。
+// 失败时仅丢弃尚未形成完整 Tool Use/Tool Result 的历史尾部。
+// 已执行工具及其结果会保留；工具副作用不会回滚，也不会自动重放。
 func (a *Agent) Run(ctx context.Context, sess *session.Session, userInput string, onEvent llm.EventHandler) error {
-	initial := sess.Len()
+	checkpoint := sess.Len()
+	fail := func(err error) error {
+		sess.Truncate(checkpoint)
+		return err
+	}
 	sess.AppendUser(userInput)
 	for turn := 0; turn < a.maxTurns; turn++ {
 		if err := ctx.Err(); err != nil {
-			sess.Truncate(initial)
-			return err
+			return fail(err)
 		}
 		call := llm.Call{
 			System:   a.system,
@@ -74,20 +77,25 @@ func (a *Agent) Run(ctx context.Context, sess *session.Session, userInput string
 		}
 		msg, err := a.model.Stream(ctx, call, onEvent)
 		if err != nil {
-			sess.Truncate(initial)
-			return err
+			return fail(err)
 		}
 		sess.Append(msg.ToParam())
 
-		// 续跑判据:本回合出现 tool_use 即续跑,否则 Turn 结束。
+		// 续跑判据:本次模型响应出现 tool_use 即续跑,否则 Turn 结束。
 		uses := extractToolUses(msg)
 		if len(uses) == 0 {
+			if err := ctx.Err(); err != nil {
+				return fail(err)
+			}
 			return nil
 		}
 		sess.Append(anthropic.NewUserMessage(a.executeTools(ctx, uses)...))
+		checkpoint = sess.Len()
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
 	}
-	sess.Truncate(initial)
-	return fmt.Errorf("agent: 超过最大回合数 %d,可能陷入循环", a.maxTurns)
+	return fail(fmt.Errorf("agent: 超过模型调用次数上限 %d,可能陷入循环", a.maxTurns))
 }
 
 // extractToolUses 从 assistant 消息中提取所有 tool_use 块。
@@ -113,6 +121,9 @@ func (a *Agent) executeTools(ctx context.Context, uses []anthropic.ToolUseBlock)
 
 // executeOne 执行单个 tool_use;未知工具与执行异常都转成 error tool_result 回灌。
 func (a *Agent) executeOne(ctx context.Context, u anthropic.ToolUseBlock) anthropic.ContentBlockParamUnion {
+	if err := ctx.Err(); err != nil {
+		return cancelledToolResult(u, err)
+	}
 	if a.tools == nil {
 		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("未知工具: %s", u.Name)))
 	}
@@ -121,7 +132,11 @@ func (a *Agent) executeOne(ctx context.Context, u anthropic.ToolUseBlock) anthro
 		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("未知工具: %s", u.Name)))
 	}
 	// 权限安全闸:危险工具在 ask 模式下需确认;被拒以"用户拒绝"回灌。
-	if !a.gate.Approve(t.IsReadOnly(u.Input), u.Name, u.Input) {
+	approved := a.gate.Approve(ctx, t.IsReadOnly(u.Input), u.Name, u.Input)
+	if err := ctx.Err(); err != nil {
+		return cancelledToolResult(u, err)
+	}
+	if !approved {
 		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("用户拒绝了工具调用 %s", u.Name)))
 	}
 	res, err := t.Run(ctx, u.Input)
@@ -129,6 +144,10 @@ func (a *Agent) executeOne(ctx context.Context, u anthropic.ToolUseBlock) anthro
 		res = tool.ErrorResult(fmt.Sprintf("工具 %s 执行异常: %v", u.Name, err))
 	}
 	return toolResult(u.ID, res)
+}
+
+func cancelledToolResult(u anthropic.ToolUseBlock, err error) anthropic.ContentBlockParamUnion {
+	return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("工具调用 %s 已取消，未执行: %v", u.Name, err)))
 }
 
 // toolResult 把 tool.Result 转成 Anthropic ToolResultBlockParam,配对 tool_use_id。

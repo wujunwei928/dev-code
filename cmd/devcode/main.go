@@ -2,7 +2,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -33,8 +32,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	// stdin 由 REPL 与 ask 模式的终端确认器共享(同一 bufio.Reader,避免双重缓冲)。
-	stdin := bufio.NewReader(os.Stdin)
+	// 单一输入读取者供 REPL 与审批共享，取消审批不会留下竞争下一条输入的读取者。
+	stdin := repl.NewInput(os.Stdin)
 	gate := permission.NewGate(permission.Mode(cfg.PermissionMode), &terminalAskee{in: stdin, out: os.Stdout})
 
 	model := llm.NewAnthropicClient(cfg.APIKey, cfg.BaseURL, cfg.Model, cfg.MaxTokens)
@@ -68,14 +67,20 @@ func main() {
 
 // terminalAskee 在 ask 模式下向用户确认一次危险工具调用(输入 y/yes 放行,其余拒绝)。
 type terminalAskee struct {
-	in  *bufio.Reader
+	in  *repl.Input
 	out io.Writer
 }
 
 // Confirm 实现 permission.Askee。
-func (a *terminalAskee) Confirm(name string, params json.RawMessage) bool {
+func (a *terminalAskee) Confirm(ctx context.Context, name string, params json.RawMessage) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	fmt.Fprintf(a.out, "\n⚠ 即将执行 %s,参数: %s\n允许执行? [y/N] ", name, string(params))
-	line, _ := a.in.ReadString('\n')
+	line, err := a.in.ReadLine(ctx)
+	if err != nil || ctx.Err() != nil {
+		return false
+	}
 	line = strings.TrimSpace(strings.ToLower(line))
 	return line == "y" || line == "yes"
 }
