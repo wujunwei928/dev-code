@@ -37,7 +37,15 @@ func (*GrepTool) Description() string {
 
 func (*GrepTool) InputSchema() json.RawMessage { return SchemaFrom(GrepInput{}) }
 
-func (*GrepTool) IsReadOnly(json.RawMessage) bool { return true }
+// IsReadOnly 感知路径边界:默认搜索工作目录(path 为空)与界内路径只读;
+// 越界返回 false(ask 模式下触发用户确认)。
+func (t *GrepTool) IsReadOnly(params json.RawMessage) bool {
+	var in GrepInput
+	if err := json.Unmarshal(params, &in); err != nil {
+		return false // 参数无法解析时按非只读处理(保守侧)
+	}
+	return withinWorkdir(t.workdir, in.Path)
+}
 
 func (t *GrepTool) Run(ctx context.Context, params json.RawMessage) (Result, error) {
 	var in GrepInput

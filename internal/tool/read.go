@@ -36,7 +36,14 @@ func (*ReadTool) Description() string {
 
 func (*ReadTool) InputSchema() json.RawMessage { return SchemaFrom(ReadInput{}) }
 
-func (*ReadTool) IsReadOnly(json.RawMessage) bool { return true }
+// IsReadOnly 感知路径边界:工作目录内只读;越界返回 false(ask 模式下触发用户确认)。
+func (t *ReadTool) IsReadOnly(params json.RawMessage) bool {
+	var in ReadInput
+	if err := json.Unmarshal(params, &in); err != nil {
+		return false // 参数无法解析时按非只读处理(保守侧)
+	}
+	return withinWorkdir(t.workdir, in.Path)
+}
 
 func (t *ReadTool) Run(_ context.Context, params json.RawMessage) (Result, error) {
 	var in ReadInput

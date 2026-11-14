@@ -69,3 +69,11 @@ _Avoid_: 模型供应商、backend
 **Permission Mode（权限模式）**：
 工具执行的安全闸，决定危险工具（Bash/Write/Edit）执行前是否需人工确认。
 _Avoid_: 权限系统、approval、授权
+
+**Hard Deny（硬拒绝）**：
+灾难级操作的最高优先级拦截，在任何 Permission Mode 下都不执行，拒绝原因以 Tool Result 回灌。与 ask 确认的区别：硬拒绝不可被用户授权放行。
+_Avoid_: 拉黑、封禁、黑名单
+
+**Path Boundary（路径边界）**：
+文件类 Tool 的读写分级约束：写操作（Write/Edit）越出工作目录即 Hard Deny；读操作（Read/Grep）越界视为危险，在 ask 模式下需确认。
+_Avoid_: 沙箱、目录限制

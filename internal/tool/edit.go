@@ -52,6 +52,10 @@ func (t *EditTool) Run(ctx context.Context, params json.RawMessage) (Result, err
 	if in.OldString == in.NewString {
 		return ErrorResult("old_string 与 new_string 相同,无需替换"), nil
 	}
+	// 路径边界(读写分级):写操作越出工作目录在任何权限模式下都拒绝。
+	if !withinWorkdir(t.workdir, in.Path) {
+		return ErrorResult(fmt.Sprintf("拒绝编辑工作目录之外的路径 %q(工作目录 %q)。如确需修改工作目录外的文件,请提示用户手动处理", in.Path, t.workdir)), nil
+	}
 	path := resolvePath(t.workdir, in.Path)
 	data, err := os.ReadFile(path)
 	if err != nil {

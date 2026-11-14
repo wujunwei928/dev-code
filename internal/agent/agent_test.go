@@ -235,7 +235,7 @@ func TestRun_AskGateApprovesReadOnlyDeniesDanger(t *testing.T) {
 	sess := session.New()
 	model := llmtest.NewScriptedModel(
 		llmtest.ToolUseResponse("t1", "Read", map[string]any{"path": "f.txt"}),     // 只读,放行
-		llmtest.ToolUseResponse("t2", "Bash", map[string]any{"command": "echo x"}), // 危险,拒绝
+		llmtest.ToolUseResponse("t2", "Bash", map[string]any{"command": "rm foo.txt"}), // 危险(未识别词),拒绝
 		llmtest.TextResponse("收到拒绝"),
 	)
 	a := New(Config{
@@ -296,5 +296,64 @@ func TestRun_ErrorRecovery(t *testing.T) {
 	}
 	if !strings.Contains(lastResult, "正确内容") {
 		t.Errorf("对路径 Read 应读到正确内容,实际 %q", lastResult)
+	}
+}
+
+// 行为:ask 模式下 Read 工作目录外的绝对路径触发用户确认,界内路径免审。
+func TestRun_AskGateConfirmsReadOutsideWorkdir(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(filepath.Dir(dir), "outside.txt")
+	os.WriteFile(outside, []byte("外部内容"), 0o644)
+
+	confirmCalls := 0
+	gate := permission.NewGate(permission.Ask, permission.AskeeFunc(func(_ context.Context, _ string, _ json.RawMessage) bool {
+		confirmCalls++
+		return true
+	}))
+
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ToolUseResponse("t1", "Read", map[string]any{"path": outside}),
+		llmtest.ToolUseResponse("t2", "Read", map[string]any{"path": "f.txt"}),
+		llmtest.TextResponse("完成"),
+	)
+	a := New(Config{
+		Model: model,
+		Tools: tool.NewRegistry(tool.NewRead(dir)),
+		Gate:  gate,
+	})
+
+	if err := a.Run(context.Background(), sess, "读两个文件", nil); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	if confirmCalls != 1 {
+		t.Errorf("应仅对越界 Read 触发 1 次确认,实际 %d", confirmCalls)
+	}
+}
+
+// 行为:trust 模式(不设 Gate)下 Write 越界仍被路径边界拒绝——跨模式硬边界。
+func TestRun_WriteOutsideWorkdirRejectedEvenInTrust(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(filepath.Dir(dir), "pwned.txt")
+
+	sess := session.New()
+	model := llmtest.NewScriptedModel(
+		llmtest.ToolUseResponse("t1", "Write", map[string]any{"path": outside, "content": "x"}),
+		llmtest.TextResponse("写入被拒"),
+	)
+	a := New(Config{
+		Model: model,
+		Tools: tool.NewRegistry(tool.NewWrite(dir)),
+	})
+
+	if err := a.Run(context.Background(), sess, "写外部文件", nil); err != nil {
+		t.Fatalf("Run 报错: %v", err)
+	}
+	tr := model.Received()[1].Messages[2].Content[0].OfToolResult
+	if tr == nil || !tr.IsError.Value || !strings.Contains(tr.Content[0].OfText.Text, "工作目录之外") {
+		t.Fatalf("越界写入应回灌 is_error 且说明边界,实际 %+v", tr)
+	}
+	if _, statErr := os.Stat(outside); !os.IsNotExist(statErr) {
+		t.Error("外部文件不应被创建")
 	}
 }

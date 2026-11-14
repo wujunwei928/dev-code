@@ -45,6 +45,11 @@ func (t *WriteTool) Run(ctx context.Context, params json.RawMessage) (Result, er
 	if in.Path == "" {
 		return ErrorResult("path 不能为空"), nil
 	}
+	// 路径边界(读写分级):写操作越出工作目录在任何权限模式下都拒绝,
+	// 且必须在 MkdirAll 之前,避免在工作目录外创建目录。
+	if !withinWorkdir(t.workdir, in.Path) {
+		return ErrorResult(fmt.Sprintf("拒绝写入工作目录之外的路径 %q(工作目录 %q)。如确需修改工作目录外的文件,请提示用户手动处理", in.Path, t.workdir)), nil
+	}
 	path := resolvePath(t.workdir, in.Path)
 	if err := ctx.Err(); err != nil {
 		return Result{}, err

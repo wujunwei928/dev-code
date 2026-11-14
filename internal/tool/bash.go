@@ -40,7 +40,7 @@ func (*BashTool) Description() string {
 
 func (*BashTool) InputSchema() json.RawMessage { return SchemaFrom(BashInput{}) }
 
-func (*BashTool) IsReadOnly(json.RawMessage) bool { return false }
+// IsReadOnly(命令分级)与硬拒绝表见 bashgate.go。
 
 func (t *BashTool) Run(ctx context.Context, params json.RawMessage) (Result, error) {
 	var in BashInput
@@ -49,6 +49,10 @@ func (t *BashTool) Run(ctx context.Context, params json.RawMessage) (Result, err
 	}
 	if strings.TrimSpace(in.Command) == "" {
 		return ErrorResult("command 不能为空"), nil
+	}
+	// 硬拒绝表:灾难命令在任何权限模式下都不执行,不启动进程。
+	if reason := bashHardDenyReason(in.Command); reason != "" {
+		return ErrorResult(formatBashHardDeny(reason, in.Command)), nil
 	}
 	timeout := bashDefaultTimeoutSec
 	if in.Timeout != nil && *in.Timeout > 0 {
