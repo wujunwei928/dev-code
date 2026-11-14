@@ -14,11 +14,19 @@ import (
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/permission"
 	"github.com/wujunwei928/dev-code/internal/session"
+	"github.com/wujunwei928/dev-code/internal/todo"
 	"github.com/wujunwei928/dev-code/internal/tool"
 )
 
 // defaultMaxTurns 防止 agent 陷入无限工具调用循环的安全上限。
 const defaultMaxTurns = 50
+
+// todoReminderTurns 是触发任务清单提醒的闲置轮数阈值(参照 learn-claude-code s05):
+// 连续这么多个含工具调用的轮次未调用 TodoWrite 且仍有未完成项时注入提醒。
+const todoReminderTurns = 3
+
+// todoReminderFormat 是注入在 tool_result 文本尾部的提醒标记格式。
+const todoReminderFormat = "<reminder>任务清单已连续 %d 轮未更新,可能已过时,请用 TodoWrite 更新。</reminder>"
 
 // Agent 是薄 agent loop。
 type Agent struct {
@@ -28,6 +36,8 @@ type Agent struct {
 	gate      *permission.Gate
 	maxTurns  int
 	compactor *compact.Compactor
+	todos     *todo.Manager
+	todoTurns int // 自上次 TodoWrite 以来的含工具调用轮次
 }
 
 // Config 用于构造 Agent。
@@ -38,6 +48,7 @@ type Config struct {
 	Gate      *permission.Gate           // 权限安全闸;可为 nil(等同 trust)
 	MaxTurns  int                        // 单次 Run 最大模型调用次数（含摘要与补救）,<=0 用默认值
 	Compactor *compact.Compactor         // 可选；与一个 Session 配套的上下文管理器
+	Todos     *todo.Manager              // 可选；任务清单后端,nil 时完全不注入提醒
 }
 
 // New 构造 Agent。
@@ -53,6 +64,7 @@ func New(cfg Config) *Agent {
 		gate:      cfg.Gate,
 		maxTurns:  max,
 		compactor: cfg.Compactor,
+		todos:     cfg.Todos,
 	}
 }
 
@@ -100,7 +112,9 @@ func (a *Agent) Run(ctx context.Context, sess *session.Session, userInput string
 			}
 			return nil
 		}
-		sess.Append(anthropic.NewUserMessage(a.executeTools(ctx, uses)...))
+		results := a.executeTools(ctx, uses)
+		a.trackTodos(uses, results)
+		sess.Append(anthropic.NewUserMessage(results...))
 		checkpoint = sess.Messages()
 		if err := ctx.Err(); err != nil {
 			return fail(err)
@@ -219,6 +233,45 @@ func (a *Agent) executeOne(ctx context.Context, u anthropic.ToolUseBlock) anthro
 		res = tool.ErrorResult(fmt.Sprintf("工具 %s 执行异常: %v", u.Name, err))
 	}
 	return toolResult(u.ID, res)
+}
+
+// trackTodos 维护任务清单提醒:本轮含 TodoWrite 则闲置计数清零,否则计数+1;
+// 连续 todoReminderTurns 轮未更新且仍有未完成项时,把提醒追加到本轮最后一个
+// tool_result 文本尾部——不新增消息、不破坏 tool_use/tool_result 配对(ADR-0002)。
+func (a *Agent) trackTodos(uses []anthropic.ToolUseBlock, results []anthropic.ContentBlockParamUnion) {
+	if a.todos == nil {
+		return
+	}
+	if containsTool(uses, "TodoWrite") {
+		a.todoTurns = 0
+		return
+	}
+	a.todoTurns++
+	if a.todoTurns >= todoReminderTurns && a.todos.HasPending() {
+		appendReminder(results, fmt.Sprintf(todoReminderFormat, a.todoTurns))
+	}
+}
+
+// appendReminder 在最后一个 tool_result 的文本尾部追加提醒(原地修改)。
+func appendReminder(results []anthropic.ContentBlockParamUnion, text string) {
+	for i := len(results) - 1; i >= 0; i-- {
+		tr := results[i].OfToolResult
+		if tr == nil || len(tr.Content) == 0 || tr.Content[0].OfText == nil {
+			continue
+		}
+		tr.Content[0].OfText.Text += "\n" + text
+		return
+	}
+}
+
+// containsTool 报告本轮工具调用是否包含指定工具。
+func containsTool(uses []anthropic.ToolUseBlock, name string) bool {
+	for _, u := range uses {
+		if u.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func cancelledToolResult(u anthropic.ToolUseBlock, err error) anthropic.ContentBlockParamUnion {

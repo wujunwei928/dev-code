@@ -19,6 +19,7 @@ import (
 	"github.com/wujunwei928/dev-code/internal/prompt"
 	"github.com/wujunwei928/dev-code/internal/repl"
 	"github.com/wujunwei928/dev-code/internal/session"
+	"github.com/wujunwei928/dev-code/internal/todo"
 	"github.com/wujunwei928/dev-code/internal/tool"
 )
 
@@ -45,15 +46,19 @@ func main() {
 		llm.RetryOptions{},
 	)
 	system := prompt.System(cfg.Workdir)
+	// 任务清单:工具与 reminder 注入共享同一个内存态管理器。
+	todos := todo.New()
 	tools := tool.NewRegistry(
 		tool.NewRead(cfg.Workdir),
 		tool.NewWrite(cfg.Workdir),
 		tool.NewEdit(cfg.Workdir),
 		tool.NewBash(cfg.Workdir),
 		tool.NewGrep(cfg.Workdir),
+		tool.NewTodoWrite(todos),
 	)
 	ag := agent.New(agent.Config{
 		Model: model, Tools: tools, System: system, Gate: gate,
+		Todos:     todos,
 		Compactor: compact.New(cfg.Workdir, cfg.ContextMaxBytes),
 	})
 	sess := session.New()
