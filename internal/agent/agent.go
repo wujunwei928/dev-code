@@ -7,6 +7,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/packages/param"
@@ -198,36 +199,79 @@ func extractToolUses(msg anthropic.Message) []anthropic.ToolUseBlock {
 	return uses
 }
 
-// executeTools 逐一(串行)执行 tool_use,返回配对 tool_use_id 的 tool_result 内容块。
-// MVP 串行执行:保持 tool_result 顺序、简化权限确认;并行执行后置。
+// execution 是通过授权、待执行的工具调用。
+type execution struct {
+	idx int                        // 在本轮 uses 中的下标(tool_result 回填位置)
+	t   tool.Tool
+	u   anthropic.ToolUseBlock
+	ro  bool
+}
+
+// executeTools 两阶段执行本轮 tool_use,返回配对 tool_use_id 的 tool_result 内容块:
+// 先逐个授权(串行——ask 模式的终端确认不交错),再执行——获批的只读工具并行
+// Run,全部完成后非只读工具按原序串行 Run(避免同轮读写同一文件交错)。
+// tool_result 一律按 tool_use 原序回灌,Turn 语义与串行时一致。
 func (a *Agent) executeTools(ctx context.Context, uses []anthropic.ToolUseBlock) []anthropic.ContentBlockParamUnion {
-	results := make([]anthropic.ContentBlockParamUnion, 0, len(uses))
-	for _, u := range uses {
-		results = append(results, a.executeOne(ctx, u))
+	results := make([]anthropic.ContentBlockParamUnion, len(uses))
+	var pending []execution
+	for i, u := range uses {
+		r, e, ok := a.authorizeTool(ctx, u, i)
+		if !ok {
+			results[i] = r
+			continue
+		}
+		pending = append(pending, e)
+	}
+	// 只读批:并行执行,结果按下标写入互不冲突。
+	var wg sync.WaitGroup
+	for _, e := range pending {
+		if !e.ro {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[e.idx] = a.runTool(ctx, e.t, e.u)
+		}()
+	}
+	wg.Wait()
+	// 写批:按原序串行。
+	for _, e := range pending {
+		if e.ro {
+			continue
+		}
+		results[e.idx] = a.runTool(ctx, e.t, e.u)
 	}
 	return results
 }
 
-// executeOne 执行单个 tool_use;未知工具与执行异常都转成 error tool_result 回灌。
-func (a *Agent) executeOne(ctx context.Context, u anthropic.ToolUseBlock) anthropic.ContentBlockParamUnion {
+// authorizeTool 做执行前检查:ctx 取消、未知工具、权限确认。
+// 通过返回待执行项;否则返回立即回灌的 error tool_result。
+func (a *Agent) authorizeTool(ctx context.Context, u anthropic.ToolUseBlock, idx int) (anthropic.ContentBlockParamUnion, execution, bool) {
 	if err := ctx.Err(); err != nil {
-		return cancelledToolResult(u, err)
+		return cancelledToolResult(u, err), execution{}, false
 	}
 	if a.tools == nil {
-		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("未知工具: %s", u.Name)))
+		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("未知工具: %s", u.Name))), execution{}, false
 	}
 	t, ok := a.tools.Get(u.Name)
 	if !ok {
-		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("未知工具: %s", u.Name)))
+		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("未知工具: %s", u.Name))), execution{}, false
 	}
 	// 权限安全闸:危险工具在 ask 模式下需确认;被拒以"用户拒绝"回灌。
-	approved := a.gate.Approve(ctx, t.IsReadOnly(u.Input), u.Name, u.Input)
+	ro := t.IsReadOnly(u.Input)
+	approved := a.gate.Approve(ctx, ro, u.Name, u.Input)
 	if err := ctx.Err(); err != nil {
-		return cancelledToolResult(u, err)
+		return cancelledToolResult(u, err), execution{}, false
 	}
 	if !approved {
-		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("用户拒绝了工具调用 %s", u.Name)))
+		return toolResult(u.ID, tool.ErrorResult(fmt.Sprintf("用户拒绝了工具调用 %s", u.Name))), execution{}, false
 	}
+	return anthropic.ContentBlockParamUnion{}, execution{idx: idx, t: t, u: u, ro: ro}, true
+}
+
+// runTool 执行已授权的工具调用;执行异常转成 error tool_result 回灌。
+func (a *Agent) runTool(ctx context.Context, t tool.Tool, u anthropic.ToolUseBlock) anthropic.ContentBlockParamUnion {
 	res, err := t.Run(ctx, u.Input)
 	if err != nil {
 		res = tool.ErrorResult(fmt.Sprintf("工具 %s 执行异常: %v", u.Name, err))

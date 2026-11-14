@@ -133,9 +133,24 @@ func jsonString(s string) string {
 // ToolUseResponse 构造一个 tool_use 响应:模型请求调用 name 工具,
 // input 序列化为 tool_use 的输入(模型据此触发工具执行)。
 func ToolUseResponse(id, name string, input any) Response {
-	inputJSON, _ := json.Marshal(input)
-	return Response{
-		Message: assistantMessage(blockFromJSON(
-			`{"type":"tool_use","id":` + jsonString(id) + `,"name":` + jsonString(name) + `,"input":` + string(inputJSON) + `}`)),
+	return ToolUsesResponse(ToolUse{ID: id, Name: name, Input: input})
+}
+
+// ToolUse 描述一次脚本化的工具调用请求。
+type ToolUse struct {
+	ID    string
+	Name  string
+	Input any
+}
+
+// ToolUsesResponse 构造一个含多个 tool_use 块的响应:模型在同轮请求多个工具,
+// 用于触发 agent 的并发执行路径。
+func ToolUsesResponse(uses ...ToolUse) Response {
+	blocks := make([]anthropic.ContentBlockUnion, 0, len(uses))
+	for _, u := range uses {
+		inputJSON, _ := json.Marshal(u.Input)
+		blocks = append(blocks, blockFromJSON(
+			`{"type":"tool_use","id":` + jsonString(u.ID) + `,"name":` + jsonString(u.Name) + `,"input":` + string(inputJSON) + `}`))
 	}
+	return Response{Message: assistantMessage(blocks...)}
 }

@@ -1,7 +1,9 @@
 package todo
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -63,8 +65,7 @@ func TestHasPending_AllCompleted(t *testing.T) {
 }
 
 // 行为:非法清单(超上限/content 空/多 in_progress/非法 status)被拒且清单不变。
-func TestReplace_RejectsInvalidAndKeepsOld(t *testing.T) {
-	m := New()
+func TestReplace_RejectsInvalidAndKeepsOld(t *testing.T) {	m := New()
 	valid := []Item{{Content: "旧项", Status: StatusPending}}
 	if err := m.Replace(valid); err != nil {
 		t.Fatal(err)
@@ -95,5 +96,29 @@ func TestReplace_RejectsInvalidAndKeepsOld(t *testing.T) {
 		if got := m.Render(); !strings.Contains(got, "旧项") {
 			t.Errorf("%s: 拒绝后清单应保持不变,实际:\n%s", tc.name, got)
 		}
+	}
+}
+
+// 行为:并发 Replace/Render 安全(TodoWrite 属 agent 并行只读工具集合,-race 下无竞争),
+// 终态为某一次完整替换的结果。
+func TestReplace_ConcurrentSafe(t *testing.T) {
+	m := New()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_ = m.Replace([]Item{
+				{Content: fmt.Sprintf("清单%d-A", i), Status: StatusPending},
+				{Content: fmt.Sprintf("清单%d-B", i), Status: StatusInProgress},
+			})
+			_ = m.Render()
+			_ = m.HasPending()
+		}(i)
+	}
+	wg.Wait()
+	got := m.Render()
+	if !strings.Contains(got, "清单") || !strings.Contains(got, "-B") {
+		t.Errorf("终态应为某次完整替换的结果,实际:\n%s", got)
 	}
 }

@@ -54,6 +54,7 @@ func main() {
 		tool.NewEdit(cfg.Workdir),
 		tool.NewBash(cfg.Workdir),
 		tool.NewGrep(cfg.Workdir),
+		tool.NewGlob(cfg.Workdir),
 		tool.NewTodoWrite(todos),
 	)
 	ag := agent.New(agent.Config{

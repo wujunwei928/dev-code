@@ -9,6 +9,7 @@ package todo
 import (
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // 任务状态常量。
@@ -27,8 +28,10 @@ type Item struct {
 	Status  string `json:"status" jsonschema:"description=状态:pending|in_progress|completed,required"`
 }
 
-// Manager 是内存态任务清单。零值可用;agent 循环串行访问,无需加锁。
+// Manager 是内存态任务清单。零值可用。
+// TodoWrite 属 agent 的只读工具集合,同轮多个调用会并行执行,故内部加锁。
 type Manager struct {
+	mu    sync.Mutex
 	items []Item
 }
 
@@ -37,6 +40,8 @@ func New() *Manager { return &Manager{} }
 
 // Replace 校验并整表替换清单;校验失败返回指出违反项的错误,清单保持不变。
 func (m *Manager) Replace(items []Item) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if len(items) > MaxItems {
 		return fmt.Errorf("清单超过 %d 项上限(实际 %d 项)", MaxItems, len(items))
 	}
@@ -63,6 +68,8 @@ func (m *Manager) Replace(items []Item) error {
 
 // HasPending 报告是否存在未完成项。
 func (m *Manager) HasPending() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, it := range m.items {
 		if it.Status != StatusCompleted {
 			return true
@@ -73,6 +80,8 @@ func (m *Manager) HasPending() bool {
 
 // Render 渲染带状态符号的中文清单。
 func (m *Manager) Render() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if len(m.items) == 0 {
 		return "(清单为空)"
 	}
