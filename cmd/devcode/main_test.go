@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wujunwei928/dev-code/internal/config"
 	"github.com/wujunwei928/dev-code/internal/repl"
 )
 
@@ -92,5 +93,23 @@ func TestWorkdirWarning(t *testing.T) {
 	warn := workdirWarning(".", `D:\other\repo`)
 	if warn == "" || !strings.Contains(warn, "不一致") {
 		t.Fatalf("不一致时应警告: %q", warn)
+	}
+}
+
+// 行为:会话文件创建失败不退出——降级为内存会话并继续可用。
+func TestOpenSessionDegradesWhenCreateFails(t *testing.T) {
+	// workdir 指向普通文件,sessions 目录无法创建。
+	tmp := t.TempDir()
+	file := filepath.Join(tmp, "plainfile")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sess, store, resumed := openSession(config.Config{Workdir: file, Model: "m"}, "", false)
+	if resumed || store != nil || sess == nil || sess.Len() != 0 {
+		t.Fatalf("创建失败应降级内存会话: resumed=%v store=%v", resumed, store)
+	}
+	sess.AppendUser("hi")
+	if sess.Len() != 1 {
+		t.Fatalf("降级会话应可继续使用: %d", sess.Len())
 	}
 }

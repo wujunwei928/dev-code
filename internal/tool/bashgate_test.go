@@ -18,6 +18,12 @@ func TestBash_HardDeny(t *testing.T) {
 		"sudo rm -rf /usr",
 		"rm -rf C:\\",
 		"Remove-Item -Recurse -Force /",
+		"Remove-Item -Recurse -Force C:\\Windows", // Windows 反斜杠系统目录
+		"rm -rf '/'",                             // 引号包裹的盘根
+		"rm --recursive --force /",                // 长选项旗标
+		"rm -rf /etc; echo done",                  // 目标路径紧接连接符
+		"rm -rf /&& echo done",                    // 无空格连接符
+		"Remove-Item -Recurse -Force C:\\Windows; echo done",
 		"mkfs.ext4 /dev/sda1",
 		"dd if=/dev/zero of=/dev/sda",
 		"shutdown now",
@@ -62,10 +68,13 @@ func TestBash_IsReadOnlySafe(t *testing.T) {
 		"git log --oneline",
 		"git show",
 		"git branch",
+		"git branch -v", // 查询旗标白名单内
+		"git branch -a", //
 		"echo hello",
 		"pwd",
 		"cd sub && ls",
 		"git status && cat x",
+		"git status -uall", // -u 只对 branch 判写,untracked 模式不受影响
 		"ls | grep foo",
 		"type notes.txt",
 		"dir",
@@ -85,8 +94,29 @@ func TestBash_IsReadOnlyUnsafe(t *testing.T) {
 		"rm foo.txt",              // 危险词
 		"del foo.txt",             // Windows 删除
 		"git push",                // git 非只读子命令
+		"git branch -D feature",   // git 分支删除旗标
+		"git branch -m old new",   // git 分支改名旗标
+		"git branch feature-v2",   // 位置参数=创建分支(写)
+		"git branch -f other HEAD", // 位置参数+强制旗标
+		"rg --pre gdb -n main",    // rg --pre 注入预处理命令
+		"rg --pre=./p.sh x",       // rg --pre= 等号形态
+		"rg --pre\tgdb x",         // 制表符分隔的 --pre
+		"env",                     // env 前缀可执行任意命令
+		"env GIT=1 git push",      // env 注入环境并执行写命令
+		"git diff --no-index --output=proof.patch a.txt b.txt", // --output 写文件
+		"git log --output=x.log",  // log --output 写文件
+		"git show --output=y",     // show --output 写文件
+		"git branch --unset-upstream", // branch 写上游配置
+		"git branch -u origin/main",   // branch -u 写上游配置
+		"git branch --edit-description", // branch 编辑描述(写+启动编辑器)
+		"git branch -e",                // --edit-description 短形态
+		"echo review\nmkdir proof",     // 多行命令:第二行未识别命令
 		"go test ./...",           // 未识别命令(保守侧)
 		"echo hi && rm foo",       // 复合:任一子命令危险
+		"echo review > proof.txt", // 重定向写文件
+		"cat a.go > b.go",         // 安全首词加重定向
+		"grep x a >> b",           // 追加重定向
+		"cat < in.txt",            // 安全首词加输入重定向
 		"cat x | sudo tee /etc/y", // 管道后段 sudo
 		"find . -name x -delete",  // find 破坏性标志
 		"find . -exec rm {} ;",    // find -exec

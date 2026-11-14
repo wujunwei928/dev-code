@@ -77,11 +77,14 @@ func TestAppendThenResumeRoundTrip(t *testing.T) {
 }
 
 func TestResumeTrimsDanglingToolUse(t *testing.T) {
-	sess, _, path := mustPersisted(t)
+	sess, store, path := mustPersisted(t)
 	sess.AppendUser("hi")
 	sess.Append(msgFromJSON(t, `{"role":"assistant","content":[{"type":"text","text":"看下"}]}`))
 	// 崩溃现场:assistant 发出 tool_use 后进程终止,没有配对的 tool_result。
+	// 恢复前原句柄已随进程退出释放(此处显式 Close,否则 Windows 上
+	// 恢复时的修复性 rename 会因文件仍被写句柄持有而失败)。
 	sess.Append(msgFromJSON(t, `{"role":"assistant","content":[{"type":"tool_use","id":"t9","name":"Read","input":{}}]}`))
+	store.Close()
 
 	resumed, store2, err := Resume(path)
 	if err != nil {
@@ -191,6 +194,130 @@ func TestListIDsAndLatest(t *testing.T) {
 	}
 	if _, ok := LatestID(filepath.Join(dir, "不存在")); ok {
 		t.Fatal("目录不存在时不应有可恢复会话")
+	}
+}
+
+// appendRaw 直接向会话文件追加原始字节(模拟崩溃撕裂写)。
+func appendRaw(t *testing.T, path, s string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 行为:恢复时把丢弃过内容的文件先修复到与内存一致——带换行的损坏尾行
+// 不会因续写升级成中段损坏,再次恢复成功且两条消息完整。
+func TestResumeRepairsCorruptTailWithNewline(t *testing.T) {
+	sess, store, path := mustPersisted(t)
+	sess.AppendUser("hi")
+	store.Close()
+	appendRaw(t, path, `{"broken`+"\n")
+
+	s2, st2, err := Resume(path)
+	if err != nil || s2.Len() != 1 {
+		t.Fatalf("首次恢复应容忍尾行损坏: err=%v len=%d", err, s2.Len())
+	}
+	s2.AppendUser("继续")
+	st2.Close()
+
+	s3, st3, err := Resume(path)
+	defer st3.Close()
+	if err != nil {
+		t.Fatalf("续写后再次恢复应成功(文件已在恢复时修复): %v", err)
+	}
+	if s3.Len() != 2 || s3.Messages()[1].Content[0].OfText.Text != "继续" {
+		t.Fatalf("续写消息应完整保留,实际 %d 条", s3.Len())
+	}
+}
+
+// 行为:无换行的撕裂写(真实崩溃形态)——续写行不与垃圾行合并而被静默丢弃。
+func TestResumeRepairsCorruptTailTornWrite(t *testing.T) {
+	sess, store, path := mustPersisted(t)
+	sess.AppendUser("hi")
+	store.Close()
+	appendRaw(t, path, `{"role":"user","content":[{"type":"text","text":"被截`)
+
+	s2, st2, err := Resume(path)
+	if err != nil || s2.Len() != 1 {
+		t.Fatalf("首次恢复应容忍并只剩 1 条: err=%v len=%d", err, s2.Len())
+	}
+	s2.AppendUser("继续")
+	st2.Close()
+
+	s3, st3, err := Resume(path)
+	defer st3.Close()
+	if err != nil {
+		t.Fatalf("再次恢复应成功: %v", err)
+	}
+	if s3.Len() != 2 || s3.Messages()[1].Content[0].OfText.Text != "继续" {
+		t.Fatalf("续写消息不应与垃圾行合并丢失,实际 %d 条", s3.Len())
+	}
+}
+
+// 行为:恢复修剪掉的悬挂 tool_use 落盘清除,续写后不再复活。
+func TestResumeRepairsTrimmedDangling(t *testing.T) {
+	sess, store, path := mustPersisted(t)
+	sess.AppendUser("hi")
+	sess.Append(msgFromJSON(t, `{"role":"assistant","content":[{"type":"tool_use","id":"t9","name":"Read","input":{}}]}`))
+	store.Close()
+
+	s2, st2, err := Resume(path)
+	if err != nil || s2.Len() != 1 {
+		t.Fatalf("首次恢复应修剪为 1 条: err=%v len=%d", err, s2.Len())
+	}
+	s2.AppendUser("继续")
+	st2.Close()
+
+	s3, st3, err := Resume(path)
+	defer st3.Close()
+	if err != nil {
+		t.Fatalf("再次恢复应成功: %v", err)
+	}
+	if s3.Len() != 2 {
+		t.Fatalf("修剪应已落盘,恢复应为 2 条,实际 %d", s3.Len())
+	}
+	for i, m := range s3.Messages() {
+		for _, b := range m.Content {
+			if b.OfToolUse != nil {
+				t.Fatalf("第 %d 条仍含未配对 tool_use,悬挂回合复活", i+1)
+			}
+		}
+	}
+}
+
+// 行为:尾行 JSON 完整但缺换行(撕裂写的另一半形态)——恢复时补齐,
+// 续写不与残缺行合并,再次恢复消息完整。
+func TestResumeRepairsTailWithoutNewline(t *testing.T) {
+	sess, store, path := mustPersisted(t)
+	sess.AppendUser("hi")
+	store.Close()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bytes.TrimSuffix(data, []byte("\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, st2, err := Resume(path)
+	if err != nil || s2.Len() != 1 {
+		t.Fatalf("缺尾换行应正常恢复: err=%v len=%d", err, s2.Len())
+	}
+	s2.AppendUser("继续")
+	st2.Close()
+
+	s3, st3, err := Resume(path)
+	defer st3.Close()
+	if err != nil {
+		t.Fatalf("续写后再次恢复应成功: %v", err)
+	}
+	if s3.Len() != 2 || s3.Messages()[1].Content[0].OfText.Text != "继续" {
+		t.Fatalf("续写消息不应与残缺行合并丢失,实际 %d 条", s3.Len())
 	}
 }
 

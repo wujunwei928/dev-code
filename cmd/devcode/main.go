@@ -49,7 +49,9 @@ func main() {
 
 	// 会话持久化:默认新会话;-c 恢复最近,-r 恢复指定 id(ADR-0004)。
 	sess, store, resumed := openSession(cfg, *resumeID, *continueLatest)
-	defer store.Close()
+	if store != nil {
+		defer store.Close()
+	}
 	if resumed {
 		meta := store.Meta()
 		fmt.Printf("          | session:  已恢复 %s（%d 条消息，创建于 %s）\n",
@@ -57,8 +59,10 @@ func main() {
 		if warn := workdirWarning(cfg.Workdir, meta.Workdir); warn != "" {
 			fmt.Printf("          ⚠ %s\n", warn)
 		}
-	} else {
+	} else if store != nil {
 		fmt.Printf("          | session:  %s\n", store.Meta().ID)
+	} else {
+		fmt.Println("          | session:  内存会话（持久化不可用）")
 	}
 
 	// 单一输入读取者供 REPL 与审批共享，取消审批不会留下竞争下一条输入的读取者。
@@ -133,8 +137,9 @@ func openSession(cfg config.Config, resumeID string, continueLatest bool) (*sess
 	if path == "" {
 		sess, store, err := session.NewPersisted(dir, cfg.Model, cfg.Workdir)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "✗ 创建会话文件失败: %v\n", err)
-			os.Exit(1)
+			// 创建失败不炸会话:降级为内存会话并告警(同运行中写盘失败的降级语义)。
+			fmt.Fprintf(os.Stderr, "⚠ 创建会话文件失败,已降级为内存会话: %v\n", err)
+			return session.New(), nil, false
 		}
 		return sess, store, false
 	}

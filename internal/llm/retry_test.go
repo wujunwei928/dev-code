@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,6 +168,103 @@ func TestRetryClient_MidStreamFailureNoRetry(t *testing.T) {
 	}
 }
 
+// 行为:流已开始输出后失败,配置了备用模型也不切换重放——半截文本已渲染,
+// 备用模型只会拼出主备混合文本(与链内不自动重试同一守则)。
+func TestRetryClient_MidStreamFailureSkipsFallback(t *testing.T) {
+	inner := llmtest.NewScriptedModel(
+		llmtest.MidStreamErrorResponse(errors.New("connection reset by peer"), "半截"),
+		llmtest.TextResponse("不应出现"),
+	)
+	var events []llm.Event
+	c := llm.NewRetryClient(inner, "fb-model", llm.RetryOptions{Sleep: noSleep})
+
+	_, err := c.Stream(context.Background(), llm.Call{}, func(ev llm.Event) { events = append(events, ev) })
+	if err == nil || !strings.Contains(err.Error(), "connection reset") {
+		t.Fatalf("应返回断流错误,实际 %v", err)
+	}
+	if inner.Calls() != 1 {
+		t.Errorf("断流不应进备用模型,应只请求 1 次,实际 %d", inner.Calls())
+	}
+	for _, ev := range events {
+		if ev.Type == llm.EventStatus && strings.Contains(ev.TextDelta, "切换备用模型") {
+			t.Error("断流不应有切换备用模型的状态提示")
+		}
+	}
+}
+
+// 行为:重试策略唯一归 RetryClient——SDK 内建重试已关闭,持续 429 下一次
+// Stream 共 4 次 HTTP 请求(1+3 重试),不因双层重试翻倍。
+func TestRetryClient_SingleLayerHTTPRequests(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	client := llm.NewAnthropicClient("k", srv.URL, "m", 16)
+	c := llm.NewRetryClient(client, "", llm.RetryOptions{MaxRetries: 3, Sleep: noSleep})
+
+	if _, err := c.Stream(context.Background(), llm.Call{}, nil); err == nil {
+		t.Fatal("持续 429 应失败")
+	}
+	if hits != 4 {
+		t.Errorf("应共 4 次 HTTP 请求(SDK 内建重试已关闭),实际 %d", hits)
+	}
+}
+
+// 行为:任何流式事件(不限 text_delta)都标记流已开始——message_start 后
+// 断流(工具调用阶段常见)不自动重试,只发出 1 次请求。
+func TestAnthropicClient_StreamEventStopsRetry(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		// 声明的长度大于实际写入:客户端读到 EOF 时得到 unexpected EOF。
+		w.Header().Set("Content-Length", "4096")
+		fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n")
+	}))
+	defer srv.Close()
+	client := llm.NewAnthropicClient("k", srv.URL, "m", 16)
+	c := llm.NewRetryClient(client, "", llm.RetryOptions{MaxRetries: 3, Sleep: noSleep})
+
+	var streamEvents int
+	_, err := c.Stream(context.Background(), llm.Call{}, func(ev llm.Event) {
+		if ev.Type == llm.EventStreamEvent {
+			streamEvents++
+		}
+	})
+	if err == nil {
+		t.Fatal("截断的流应报错")
+	}
+	if hits != 1 {
+		t.Errorf("流已开始(message_start 已收到)不应重试,应 1 次 HTTP,实际 %d", hits)
+	}
+	if streamEvents == 0 {
+		t.Error("message_start 应产生 EventStreamEvent 通知")
+	}
+}
+
+// 行为:建立阶段的裸 io.EOF(服务器在响应头之前关闭连接)按错误链识别,
+// 退避后重试成功。
+func TestRetryClient_EstablishEOFRetries(t *testing.T) {
+	inner := llmtest.NewScriptedModel(
+		llmtest.ErrorResponse(io.EOF),
+		llmtest.TextResponse("成功"),
+	)
+	c := llm.NewRetryClient(inner, "", llm.RetryOptions{Sleep: noSleep})
+
+	msg, err := c.Stream(context.Background(), llm.Call{}, nil)
+	if err != nil {
+		t.Fatalf("EOF 后重试应成功: %v", err)
+	}
+	if got := msg.Content[0].AsText().Text; got != "成功" {
+		t.Errorf("应返回成功消息,实际 %q", got)
+	}
+	if inner.Calls() != 2 {
+		t.Errorf("EOF 应重试一次,共 2 次请求,实际 %d", inner.Calls())
+	}
+}
+
 // 行为:不可重试错误(如 401)与 ctx 取消不重试。
 func TestRetryClient_NonRetryableAndCancel(t *testing.T) {
 	// 401:立即失败
@@ -225,6 +324,8 @@ func TestIsRetryableStreamError(t *testing.T) {
 		{apiErr(401), false},
 		{apiErr(404), false},
 		{fmt.Errorf("wrapped: %w", apiErr(429)), true},
+		{io.EOF, true},                                 // 建立阶段裸 EOF(错误链识别)
+		{fmt.Errorf("wrapped: %w", io.EOF), true},      //
 		{errors.New("Overloaded Error"), true},         // 特征串大小写不敏感
 		{errors.New("connection reset by peer"), true}, //
 		{errors.New("unexpected EOF"), true},           //

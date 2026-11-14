@@ -39,6 +39,10 @@ const (
 	EventTextDelta EventType = "text_delta"
 	// EventStatus 是运行时状态提示，不是模型生成的文本。
 	EventStatus EventType = "status"
+	// EventStreamEvent 通知收到任意流式事件(不限 text_delta,如 message_start、
+	// tool_use 块开始)。供重试装饰器以"收到过任何事件"判定流已开始——
+	// 已开始输出的流中断后不自动重试;文本渲染不受影响。
+	EventStreamEvent EventType = "stream_event"
 )
 
 // Call 是一次模型调用请求(Anthropic Messages 格式)。
@@ -61,8 +65,10 @@ type AnthropicClient struct {
 
 // NewAnthropicClient 构造一个指向指定 Claude 兼容端点的 client。
 // baseURL 为空时使用 SDK 默认(Anthropic 官方)端点。
+// SDK 内建重试显式关闭(默认 2):重试策略唯一归 RetryClient 持有,
+// 否则两层重试叠乘,一次逻辑调用的 HTTP 请求数翻三倍。
 func NewAnthropicClient(apiKey, baseURL, model string, maxTokens int64) *AnthropicClient {
-	opts := []option.RequestOption{option.WithAPIKey(apiKey)}
+	opts := []option.RequestOption{option.WithAPIKey(apiKey), option.WithMaxRetries(0)}
 	if baseURL != "" {
 		opts = append(opts, option.WithBaseURL(baseURL))
 	}
@@ -110,12 +116,19 @@ func (c *AnthropicClient) Stream(ctx context.Context, call Call, onEvent EventHa
 		if err := msg.Accumulate(ev); err != nil {
 			return anthropic.Message{}, err
 		}
-		if onEvent != nil && ev.Type == "content_block_delta" {
-			d := ev.AsContentBlockDelta().Delta
-			if d.Type == "text_delta" {
+		if onEvent == nil {
+			continue
+		}
+		// 每个流事件恰好通知一次:text_delta 走文本增量,其余(含 message_start、
+		// tool_use 块开始)走 EventStreamEvent——否则工具调用阶段断流时装饰器
+		// 误判"流未开始"而自动重试。
+		if ev.Type == "content_block_delta" {
+			if d := ev.AsContentBlockDelta().Delta; d.Type == "text_delta" {
 				onEvent(Event{Type: EventTextDelta, TextDelta: d.Text})
+				continue
 			}
 		}
+		onEvent(Event{Type: EventStreamEvent})
 	}
 	if err := stream.Err(); err != nil {
 		return anthropic.Message{}, err

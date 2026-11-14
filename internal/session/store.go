@@ -74,6 +74,9 @@ func CreateStore(dir, model, workdir string) (*Store, error) {
 
 // OpenStore 打开既有会话文件,返回句柄与修剪后的消息历史。
 // 仅容忍最后一行损坏(崩溃截断的典型现场);中段损坏视为真实损坏报错。
+// 文件字节与重建快照不一致时(尾行损坏丢弃、修剪悬挂回合、尾行缺换行等)
+// 先原子重写到与内存一致,再开追加句柄——否则续写落在不一致字节之后,
+// 会把尾部问题升级成中段损坏或与残缺行合并而丢消息。
 func OpenStore(path string) (*Store, []anthropic.MessageParam, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -107,11 +110,19 @@ func OpenStore(path string) (*Store, []anthropic.MessageParam, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, nil, err
+	s := &Store{path: path, dir: filepath.Dir(path), meta: meta, snapshot: snapshot}
+	if !bytes.Equal(snapshot, data) {
+		if err := s.rewrite(snapshot); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return nil, nil, err
+		}
+		s.file = file
 	}
-	return &Store{path: path, dir: filepath.Dir(path), meta: meta, file: file, snapshot: snapshot}, messages, nil
+	return s, messages, nil
 }
 
 // Meta 返回会话元数据。
@@ -143,6 +154,11 @@ func (s *Store) Rewrite(messages []anthropic.MessageParam) error {
 	if bytes.Equal(next, s.snapshot) {
 		return nil
 	}
+	return s.rewrite(next)
+}
+
+// rewrite 以临时文件+rename 原子落盘给定字节,并重开追加句柄。
+func (s *Store) rewrite(next []byte) error {
 	tmp, err := os.CreateTemp(s.dir, ".rewrite-*")
 	if err != nil {
 		return err

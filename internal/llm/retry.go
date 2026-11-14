@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -83,19 +84,20 @@ func contextSleep(ctx context.Context, d time.Duration) error {
 }
 
 // Stream 实现 LanguageModel:主模型重试链耗尽且错误可重试、配置了备用模型时,
-// 切换备用模型再走一轮完整重试链。
+// 切换备用模型再走一轮完整重试链。流已开始输出(半截文本已渲染)时同样不切
+// 换——备用模型只会重放整段输出,在终端拼出主备混合文本。
 func (c *RetryClient) Stream(ctx context.Context, call Call, onEvent EventHandler) (anthropic.Message, error) {
-	msg, err := c.tryChain(ctx, call, onEvent)
+	msg, started, err := c.tryChain(ctx, call, onEvent)
 	if err == nil || c.fallback == "" {
 		return msg, err
 	}
-	if ctx.Err() != nil || !IsRetryableStreamError(err) {
+	if ctx.Err() != nil || started || !IsRetryableStreamError(err) {
 		return msg, err
 	}
 	emitStatus(onEvent, fmt.Sprintf("主模型重试链耗尽(%s),切换备用模型 %s", summarizeErr(err), c.fallback))
 	fb := call
 	fb.Model = c.fallback
-	fbMsg, fbErr := c.tryChain(ctx, fb, onEvent)
+	fbMsg, _, fbErr := c.tryChain(ctx, fb, onEvent)
 	if fbErr != nil {
 		return anthropic.Message{}, fmt.Errorf("主模型与备用模型 %s 均失败: %w", c.fallback, fbErr)
 	}
@@ -103,21 +105,22 @@ func (c *RetryClient) Stream(ctx context.Context, call Call, onEvent EventHandle
 }
 
 // tryChain 执行一次完整的退避重试链;链内每次失败都检查可重试性与流状态。
-func (c *RetryClient) tryChain(ctx context.Context, call Call, onEvent EventHandler) (anthropic.Message, error) {
+// 第二返回值标记最后一次尝试的流是否已开始输出。
+func (c *RetryClient) tryChain(ctx context.Context, call Call, onEvent EventHandler) (anthropic.Message, bool, error) {
 	var lastErr error
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return anthropic.Message{}, err
+			return anthropic.Message{}, false, err
 		}
 		if attempt > c.maxRetries {
-			return anthropic.Message{}, fmt.Errorf("重试 %d 次后仍失败: %w", c.maxRetries, lastErr)
+			return anthropic.Message{}, false, fmt.Errorf("重试 %d 次后仍失败: %w", c.maxRetries, lastErr)
 		}
 		if attempt > 0 {
 			wait := c.backoff << (attempt - 1)
 			emitStatus(onEvent, fmt.Sprintf("请求失败(%s),%s 后重试 %d/%d…",
 				summarizeErr(lastErr), wait, attempt, c.maxRetries))
 			if err := c.sleep(ctx, wait); err != nil {
-				return anthropic.Message{}, err
+				return anthropic.Message{}, false, err
 			}
 		}
 		// 包装 onEvent 记录"流是否已开始";已开始则不再自动重试。
@@ -130,24 +133,29 @@ func (c *RetryClient) tryChain(ctx context.Context, call Call, onEvent EventHand
 		}
 		msg, err := c.inner.Stream(ctx, call, handler)
 		if err == nil {
-			return msg, nil
+			return msg, started, nil
 		}
 		lastErr = err
 		if !IsRetryableStreamError(err) || started || ctx.Err() != nil {
-			return anthropic.Message{}, err
+			return anthropic.Message{}, started, err
 		}
 	}
 }
 
 // IsRetryableStreamError 判断错误是否值得自动重试:HTTP 429/408/5xx(含 529)
-// 或特征串匹配的网络/限流错误。ctx 取消、turn 级超时与上下文超限
-// (已有压缩补救通道)显式排除。
+// 或特征串匹配的网络/限流错误;裸 io.EOF 按错误链识别——服务器在响应头与
+// 首个流事件之前关闭连接的典型形态,其错误串"EOF"不含"unexpected eof"。
+// ctx 取消、turn 级超时与上下文超限(已有压缩补救通道)显式排除。
+// 流已开始后的断流由调用方的 started 检查拦截,不会因可重试而重放。
 func IsRetryableStreamError(err error) bool {
 	if err == nil {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
+	}
+	if errors.Is(err, io.EOF) {
+		return true
 	}
 	if IsContextLengthExceeded(err) {
 		return false
