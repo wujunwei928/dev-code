@@ -66,3 +66,10 @@ tmp/
 .devcode/context/
 # 会话文件包含源码与命令日志，只保存在本地。
 .devcode/sessions/
+
+# ===== AI 工具本地产物 =====
+# ZCode 插件的本地标记与缓存目录
+.v2c/
+.video_agent/
+# 截图/中间产物输出目录
+out/
