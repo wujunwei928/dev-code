@@ -64,3 +64,5 @@ tmp/
 .scratch/
 # 上下文原文包含源码与命令日志，只保存在本地。
 .devcode/context/
+# 会话文件包含源码与命令日志，只保存在本地。
+.devcode/sessions/

@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,5 +45,52 @@ func TestTerminalApproval_CancelThenNewPrompt(t *testing.T) {
 	go func() { _, _ = io.WriteString(writer, "no\n") }()
 	if askee.Confirm(nextCtx, "Write", nil) {
 		t.Fatal("previous yes leaked into the new approval")
+	}
+}
+
+func TestResolveResumePath(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"20260101-000000-aaaaaa.jsonl", "20260102-000000-bbbbbb.jsonl"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 精确 id。
+	path, err := resolveResumePath(dir, "20260101-000000-aaaaaa", false)
+	if err != nil || filepath.Base(path) != "20260101-000000-aaaaaa.jsonl" {
+		t.Fatalf("精确 id 解析: path=%q err=%v", path, err)
+	}
+	// 不存在的 id:报错并列出可用会话。
+	_, err = resolveResumePath(dir, "nope", false)
+	if err == nil || !strings.Contains(err.Error(), "20260101-000000-aaaaaa") {
+		t.Fatalf("不存在 id 应列出可用会话: %v", err)
+	}
+	// 最近会话。
+	path, err = resolveResumePath(dir, "", true)
+	if err != nil || filepath.Base(path) != "20260102-000000-bbbbbb.jsonl" {
+		t.Fatalf("最近会话解析: path=%q err=%v", path, err)
+	}
+	// 无可恢复会话。
+	if _, err = resolveResumePath(t.TempDir(), "", true); err == nil || !strings.Contains(err.Error(), "没有可恢复") {
+		t.Fatalf("无会话应报错: %v", err)
+	}
+	// 默认(空) → 新建。
+	if path, err = resolveResumePath(dir, "", false); err != nil || path != "" {
+		t.Fatalf("默认应新建会话: path=%q err=%v", path, err)
+	}
+}
+
+func TestWorkdirWarning(t *testing.T) {
+	abs, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warn := workdirWarning(".", abs); warn != "" {
+		t.Fatalf("一致时不应警告: %q", warn)
+	}
+	warn := workdirWarning(".", `D:\other\repo`)
+	if warn == "" || !strings.Contains(warn, "不一致") {
+		t.Fatalf("不一致时应警告: %q", warn)
 	}
 }

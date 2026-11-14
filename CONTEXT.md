@@ -13,12 +13,28 @@ _Avoid_: 助手(assistant)、机器人(bot)、AI
 _Avoid_: 轮次、迭代(iteration)、循环(loop)
 
 **Tool（工具）**：
-agent 可调用的受控能力，覆盖读、写、改、执行命令、搜索代码。
+agent 可调用的受控能力，覆盖读、写、改、执行命令、搜索代码与委派子代理。
 _Avoid_: 函数(function)、技能(skill，专指 MCP 语境)、动作(action)
 
 **Session（会话）**：
 一次连续的 agent 交互，持有有序的 Message 历史。
 _Avoid_: 对话(conversation)、聊天(chat)
+
+**Session File（会话文件）**：
+本地持久保存的会话 Message 历史（每行一条），用于跨重启恢复会话。
+_Avoid_: 上下文归档（那是压缩前的原文备份，供回查而非恢复）
+
+**Session Resume（会话恢复）**：
+从会话文件重建会话历史并继续交互；运行配置以恢复时的当前环境为准。
+_Avoid_: 长期记忆、回放
+
+**Subagent（子代理）**：
+由主 Agent 通过 Task 工具派生的一次性 Agent：以全新会话独立执行自包含的子任务，只把最终答案交回主会话，中间过程不进入主上下文；不嵌套派生子代理。
+_Avoid_: 队友(teammate)、后台任务(background task)、多 Agent 协作
+
+**Agent Type（子代理类型）**：
+Subagent 的预设分工，决定其可用工具集与附加守则：explore 只读侦察、general 通用执行。
+_Avoid_: 角色(role)、人格(persona)
 
 ## Anthropic 消息协议
 

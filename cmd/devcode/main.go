@@ -4,10 +4,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -19,11 +22,17 @@ import (
 	"github.com/wujunwei928/dev-code/internal/prompt"
 	"github.com/wujunwei928/dev-code/internal/repl"
 	"github.com/wujunwei928/dev-code/internal/session"
+	"github.com/wujunwei928/dev-code/internal/subagent"
 	"github.com/wujunwei928/dev-code/internal/todo"
 	"github.com/wujunwei928/dev-code/internal/tool"
 )
 
 func main() {
+	var (
+		continueLatest = flag.Bool("c", false, "恢复最近一次会话")
+		resumeID        = flag.String("r", "", "恢复指定 id 的会话(id 见启动横幅)")
+	)
+	flag.Parse()
 	cfg := config.FromEnv()
 
 	// 查看当前生效的 Provider、模型与权限模式。
@@ -33,10 +42,29 @@ func main() {
 		fmt.Fprintln(os.Stderr, "✗ 未设置 API key,请设置环境变量 DEV_CODE_API_KEY(或 ANTHROPIC_API_KEY)")
 		os.Exit(1)
 	}
+	if *resumeID != "" && *continueLatest {
+		fmt.Fprintln(os.Stderr, "✗ -c 与 -r 不能同时使用")
+		os.Exit(1)
+	}
+
+	// 会话持久化:默认新会话;-c 恢复最近,-r 恢复指定 id(ADR-0004)。
+	sess, store, resumed := openSession(cfg, *resumeID, *continueLatest)
+	defer store.Close()
+	if resumed {
+		meta := store.Meta()
+		fmt.Printf("          | session:  已恢复 %s（%d 条消息，创建于 %s）\n",
+			meta.ID, sess.Len(), meta.CreatedAt.Format("2006-01-02 15:04:05"))
+		if warn := workdirWarning(cfg.Workdir, meta.Workdir); warn != "" {
+			fmt.Printf("          ⚠ %s\n", warn)
+		}
+	} else {
+		fmt.Printf("          | session:  %s\n", store.Meta().ID)
+	}
 
 	// 单一输入读取者供 REPL 与审批共享，取消审批不会留下竞争下一条输入的读取者。
 	stdin := repl.NewInput(os.Stdin)
-	gate := permission.NewGate(permission.Mode(cfg.PermissionMode), &terminalAskee{in: stdin, out: os.Stdout})
+	askee := &terminalAskee{in: stdin, out: os.Stdout}
+	gate := permission.NewGate(permission.Mode(cfg.PermissionMode), askee)
 
 	// RetryClient 装饰 Provider:429/5xx/网络错误指数退避重试;
 	// 配置了 DEV_CODE_FALLBACK_MODEL 时主模型重试链耗尽后自动切换备用模型。
@@ -48,21 +76,34 @@ func main() {
 	system := prompt.System(cfg.Workdir)
 	// 任务清单:工具与 reminder 注入共享同一个内存态管理器。
 	todos := todo.New()
-	tools := tool.NewRegistry(
+	// 基础工具无会话状态,父会话与子代理共享实例;Task/TodoWrite 不在其中。
+	baseTools := []tool.Tool{
 		tool.NewRead(cfg.Workdir),
 		tool.NewWrite(cfg.Workdir),
 		tool.NewEdit(cfg.Workdir),
 		tool.NewBash(cfg.Workdir),
 		tool.NewGrep(cfg.Workdir),
 		tool.NewGlob(cfg.Workdir),
+	}
+	// Task 工具:委派一次性子代理——全新会话、共享权限闸,见 internal/subagent。
+	task := subagent.NewTaskTool(subagent.Config{
+		Model:   model,
+		Gate:    gate,
+		Askee:   askee,
+		Workdir: cfg.Workdir,
+		Tools:   baseTools,
+		Out:     os.Stdout,
+	})
+	tools := tool.NewRegistry(append(
+		append([]tool.Tool{}, baseTools...),
 		tool.NewTodoWrite(todos),
-	)
+		task,
+	)...)
 	ag := agent.New(agent.Config{
 		Model: model, Tools: tools, System: system, Gate: gate,
 		Todos:     todos,
 		Compactor: compact.New(cfg.Workdir, cfg.ContextMaxBytes),
 	})
-	sess := session.New()
 
 	// SIGTERM 触发 ctx 取消退出程序;SIGINT 交由 REPL 处理(中断当前回合回提示符)。
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
@@ -79,6 +120,58 @@ func main() {
 		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// openSession 按旗标解析会话:默认新建;-c 恢复最近;-r 恢复指定 id;失败时退出。
+func openSession(cfg config.Config, resumeID string, continueLatest bool) (*session.Session, *session.Store, bool) {
+	dir := session.SessionsDir(cfg.Workdir)
+	path, err := resolveResumePath(dir, resumeID, continueLatest)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+		os.Exit(1)
+	}
+	if path == "" {
+		sess, store, err := session.NewPersisted(dir, cfg.Model, cfg.Workdir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "✗ 创建会话文件失败: %v\n", err)
+			os.Exit(1)
+		}
+		return sess, store, false
+	}
+	sess, store, err := session.Resume(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ 恢复会话失败: %v\n", err)
+		os.Exit(1)
+	}
+	return sess, store, true
+}
+
+// resolveResumePath 决定要恢复的会话文件路径;空路径表示新建会话。
+func resolveResumePath(dir, resumeID string, continueLatest bool) (string, error) {
+	switch {
+	case resumeID != "":
+		path := filepath.Join(dir, resumeID+".jsonl")
+		if _, err := os.Stat(path); err != nil {
+			return "", fmt.Errorf("未找到会话 %s;可用会话: %s", resumeID, strings.Join(session.ListIDs(dir), ", "))
+		}
+		return path, nil
+	case continueLatest:
+		id, ok := session.LatestID(dir)
+		if !ok {
+			return "", errors.New("没有可恢复的会话")
+		}
+		return filepath.Join(dir, id+".jsonl"), nil
+	}
+	return "", nil
+}
+
+// workdirWarning 会话记录的工作目录与当前目录不一致时给出提示;一致返回空串。
+func workdirWarning(current, recorded string) string {
+	abs, err := filepath.Abs(current)
+	if err != nil || abs == recorded {
+		return ""
+	}
+	return fmt.Sprintf("会话记录的工作目录是 %s,与当前 %s 不一致;路径相关的历史结论可能不适用", recorded, abs)
 }
 
 // terminalAskee 在 ask 模式下向用户确认一次危险工具调用(输入 y/yes 放行,其余拒绝)。
