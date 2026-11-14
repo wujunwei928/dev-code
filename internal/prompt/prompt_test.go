@@ -63,3 +63,33 @@ func TestSystem_LastBlockHasCacheBreakpoint(t *testing.T) {
 		}
 	}
 }
+
+// 行为:子代理 System Prompt 在 System 基础上追加类型守则块,breakpoint 移至末块。
+func TestSubagent_AppendsTypeAddendum(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("项目约定"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	blocks := Subagent(dir, "类型守则X")
+	if len(blocks) != 3 {
+		t.Fatalf("子代理应为 system.md+AGENTS.md+守则共 3 块,实际 %d", len(blocks))
+	}
+	if blocks[2].Text != "类型守则X" {
+		t.Errorf("末块应为类型守则,实际 %q", blocks[2].Text)
+	}
+	if blocks[2].CacheControl.Type != constant.Ephemeral("ephemeral") {
+		t.Error("守则块应带 ephemeral cache_control")
+	}
+	if blocks[1].CacheControl.Type != "" {
+		t.Error("中间块不应带 cache_control")
+	}
+}
+
+// 行为:守则为空白时不追加空块,退化为与 System 相同的结构。
+func TestSubagent_EmptyAddendum(t *testing.T) {
+	blocks := Subagent(t.TempDir(), "  ")
+	if len(blocks) != 1 {
+		t.Fatalf("空守则不应追加块,实际 %d 块", len(blocks))
+	}
+}

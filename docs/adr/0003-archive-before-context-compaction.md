@@ -1,5 +1,7 @@
 # 上下文压缩前保留可回查的本地原文
 
+> 注：其中「不引入子 Agent」与「不提供跨重启 Session 恢复」两条阶段性边界已由 [ADR-0004](0004-subagent-and-session-persistence.md) 解除；其余决策继续有效。
+
 面向可信本地仓库的交互式单 Agent，先解决长会话的上下文管理。保留薄 Agent Loop、Anthropic Messages API 与现有 trust/ask 行为；本阶段不引入子 Agent、技能加载或目标完成检查。
 
 Context Compaction 优先使用无需模型的精简，仍然不足时允许当前 Provider 额外生成无工具的状态摘要。与直接丢弃旧历史相比，选择先将待精简的原文保存到独立会话目录下的 Context Archive，并忽略归档目录，使 Agent 能通过 Read 回查细节，避免为找回日志而重新执行命令。该选择会在本地持久保存会话中的源码与日志，不提供跨重启 Session 恢复。

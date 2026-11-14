@@ -9,6 +9,7 @@ import (
 	_ "embed"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
@@ -21,9 +22,26 @@ var systemPrompt string
 // 在最后一个 block 上打 ephemeral cache_control breakpoint,返回供 Call.System 使用。
 // workdir 为空时不加载 AGENTS.md。
 func System(workdir string) []anthropic.TextBlockParam {
+	return assemble(workdir, nil)
+}
+
+// Subagent 装配子代理 System Prompt:在 System 的基础上追加类型守则块,
+// 末块统一打 ephemeral cache_control breakpoint。addendum 为空时与 System 等价。
+func Subagent(workdir string, addendum string) []anthropic.TextBlockParam {
+	return assemble(workdir, []string{addendum})
+}
+
+// assemble 拼装 system.md + AGENTS.md(若存在) + 追加块,并在最后一个 block 打 breakpoint。
+func assemble(workdir string, extra []string) []anthropic.TextBlockParam {
 	blocks := []anthropic.TextBlockParam{{Text: systemPrompt}}
 	if agents := readAgentsMD(workdir); agents != "" {
 		blocks = append(blocks, anthropic.TextBlockParam{Text: agents})
+	}
+	for _, e := range extra {
+		if strings.TrimSpace(e) == "" {
+			continue
+		}
+		blocks = append(blocks, anthropic.TextBlockParam{Text: e})
 	}
 	// 整体打一个 cache breakpoint:标记最后一个 block。
 	blocks[len(blocks)-1].CacheControl = anthropic.CacheControlEphemeralParam{
