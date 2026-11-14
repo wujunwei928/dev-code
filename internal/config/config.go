@@ -25,6 +25,7 @@ type Config struct {
 	BaseURL         string // Claude 兼容端点
 	Model           string // 模型名
 	MaxTokens       int64  // 单次生成最大 token 数
+	FallbackModel   string // 备用模型名;主模型重试链耗尽后切换,空表示禁用
 	Workdir         string // agent 工作目录(读写文件、执行命令的根)
 	PermissionMode  string // 权限模式:trust | ask
 	ContextMaxBytes int    // 包含 system/tools/messages 的输入字节预算，非 token 上限
@@ -36,13 +37,15 @@ type Config struct {
 // DEV_CODE_BASE_URL > ANTHROPIC_BASE_URL > 默认 GLM 端点;
 // DEV_CODE_MODEL > ANTHROPIC_MODEL > 默认 glm-4.6;
 // DEV_CODE_WORKDIR > 当前目录 ".";
-// DEV_CODE_PERMISSION > 默认 trust；DEV_CODE_CONTEXT_MAX_BYTES > 默认 100000 字节。
+// DEV_CODE_PERMISSION > 默认 trust；DEV_CODE_CONTEXT_MAX_BYTES > 默认 100000 字节;
+// DEV_CODE_FALLBACK_MODEL(无默认,空=禁用备用模型切换)。
 func FromEnv() Config {
 	return Config{
 		APIKey:          firstNonEmpty(os.Getenv("DEV_CODE_API_KEY"), os.Getenv("ANTHROPIC_API_KEY")),
 		BaseURL:         firstNonEmpty(os.Getenv("DEV_CODE_BASE_URL"), os.Getenv("ANTHROPIC_BASE_URL"), DefaultBaseURL),
 		Model:           firstNonEmpty(os.Getenv("DEV_CODE_MODEL"), os.Getenv("ANTHROPIC_MODEL"), DefaultModel),
 		MaxTokens:       maxTokensFromEnv(),
+		FallbackModel:   os.Getenv("DEV_CODE_FALLBACK_MODEL"),
 		Workdir:         firstNonEmpty(os.Getenv("DEV_CODE_WORKDIR"), "."),
 		PermissionMode:  firstNonEmpty(os.Getenv("DEV_CODE_PERMISSION"), DefaultPermissionMode),
 		ContextMaxBytes: contextMaxBytesFromEnv(),

@@ -37,7 +37,13 @@ func main() {
 	stdin := repl.NewInput(os.Stdin)
 	gate := permission.NewGate(permission.Mode(cfg.PermissionMode), &terminalAskee{in: stdin, out: os.Stdout})
 
-	model := llm.NewAnthropicClient(cfg.APIKey, cfg.BaseURL, cfg.Model, cfg.MaxTokens)
+	// RetryClient 装饰 Provider:429/5xx/网络错误指数退避重试;
+	// 配置了 DEV_CODE_FALLBACK_MODEL 时主模型重试链耗尽后自动切换备用模型。
+	model := llm.NewRetryClient(
+		llm.NewAnthropicClient(cfg.APIKey, cfg.BaseURL, cfg.Model, cfg.MaxTokens),
+		cfg.FallbackModel,
+		llm.RetryOptions{},
+	)
 	system := prompt.System(cfg.Workdir)
 	tools := tool.NewRegistry(
 		tool.NewRead(cfg.Workdir),

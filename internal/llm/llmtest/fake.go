@@ -48,7 +48,13 @@ func (m *ScriptedModel) Stream(ctx context.Context, call llm.Call, onEvent llm.E
 	m.calls++
 	m.mu.Unlock()
 
+	// Err 非空时先推送预设事件再返回错误——可模拟"流中途断开"。
 	if resp.Err != nil {
+		if onEvent != nil {
+			for _, e := range resp.Events {
+				onEvent(e)
+			}
+		}
 		return anthropic.Message{}, resp.Err
 	}
 	if onEvent != nil {
@@ -107,6 +113,15 @@ func TextResponse(text string) Response {
 // ErrorResponse 构造一个始终返回 err 的响应。
 func ErrorResponse(err error) Response {
 	return Response{Err: err}
+}
+
+// MidStreamErrorResponse 构造"已推送一条文本增量后失败"的响应,模拟流中途断开
+// (此时重试装饰器不应自动重试,以免重复渲染半截文本)。
+func MidStreamErrorResponse(err error, textDelta string) Response {
+	return Response{
+		Err:    err,
+		Events: []llm.Event{{Type: llm.EventTextDelta, TextDelta: textDelta}},
+	}
 }
 
 // jsonString 把字符串序列化为合法 JSON 字符串字面量(含引号与转义)。
