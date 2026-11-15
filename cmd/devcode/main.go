@@ -33,7 +33,14 @@ func main() {
 		resumeID        = flag.String("r", "", "恢复指定 id 的会话(id 见启动横幅)")
 	)
 	flag.Parse()
-	cfg := config.FromEnv()
+	// 配置加载:全局 TOML(~/.devcode/config.toml)与环境变量合并;文件严格校验,出错即退出。
+	cfgPath := globalConfigPath()
+	eff, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ 配置文件错误 %s: %v\n", cfgPath, err)
+		os.Exit(1)
+	}
+	cfg := eff.Config
 
 	// 查看当前生效的 Provider、模型与权限模式。
 	fmt.Printf("dev-code | provider: %s\n          | model:    %s\n          | mode:     %s\n",
@@ -124,6 +131,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// globalConfigPath 返回全局配置文件路径 ~/.devcode/config.toml;
+// 主目录不可知时返回空串,Load 将跳过文件层,行为退回纯环境变量。
+func globalConfigPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".devcode", "config.toml")
 }
 
 // openSession 按旗标解析会话:默认新建;-c 恢复最近;-r 恢复指定 id;失败时退出。

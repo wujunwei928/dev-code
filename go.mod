@@ -3,6 +3,7 @@ module github.com/wujunwei928/dev-code
 go 1.24.10
 
 require (
+	github.com/BurntSushi/toml v1.6.0
 	github.com/anthropics/anthropic-sdk-go v1.50.2
 	github.com/invopop/jsonschema v0.14.0
 )
