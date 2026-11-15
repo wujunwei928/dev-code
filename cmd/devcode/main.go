@@ -5,14 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
+
+	"github.com/spf13/cobra"
 
 	"github.com/wujunwei928/dev-code/internal/agent"
 	"github.com/wujunwei928/dev-code/internal/compact"
@@ -27,12 +29,87 @@ import (
 	"github.com/wujunwei928/dev-code/internal/tool"
 )
 
+// 版本三要素之版本号与提交哈希:构建时经 -ldflags "-X main.Version=... -X main.Commit=..." 注入,
+// 本地源码构建保持默认 dev/none。
+var (
+	Version = "dev"
+	Commit  = "none"
+)
+
+// runOptions 汇集根命令旗标解析结果;后续工单在此结构上挂新旗标并消费其值。
+type runOptions struct {
+	continueLatest bool   // -c:恢复最近一次会话
+	resumeID       string // -r:恢复指定 id 的会话
+	noLogo         bool   // --no-logo:跳过欢迎动画(本期仅解析,不消费)
+}
+
+// rootDeps 汇集根命令工厂的外部依赖:CLI 层输出与默认路径的 REPL 启动函数。
+// 生产装配 os.Stdout/os.Stderr/startREPL;测试注入字节缓冲与 stub。
+type rootDeps struct {
+	stdout  io.Writer
+	stderr  io.Writer
+	runREPL func(runOptions) error
+}
+
+// newRootCommand 构造 cobra 根命令:无参数进 REPL,-c/-r 恢复会话,version 输出版本信息。
+func newRootCommand(deps rootDeps) *cobra.Command {
+	opts := &runOptions{}
+	cmd := &cobra.Command{
+		Use:           "devcode",
+		Short:         "dev-code 编程 Agent 的终端 REPL",
+		SilenceErrors: true, // 错误统一经 executeCommand 以 ✗ 前缀写入 stderr,保持迁移前文案
+		SilenceUsage:  true,
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			// -c/-r 互斥校验,文案与迁移前一致(校验从 REPL 装配前置到旗标解析后)。
+			if opts.resumeID != "" && opts.continueLatest {
+				return errors.New("-c 与 -r 不能同时使用")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return deps.runREPL(*opts)
+		},
+	}
+	cmd.Flags().BoolVarP(&opts.continueLatest, "continue", "c", false, "恢复最近一次会话")
+	cmd.Flags().StringVarP(&opts.resumeID, "resume", "r", "", "恢复指定 id 的会话(id 见启动横幅)")
+	cmd.Flags().BoolVar(&opts.noLogo, "no-logo", false, "跳过欢迎动画")
+	cmd.SetOut(deps.stdout)
+	cmd.SetErr(deps.stderr)
+	// completion 脚本生成器不在 spec 内,不暴露为子命令。
+	cmd.CompletionOptions.DisableDefaultCmd = true
+	cmd.AddCommand(newVersionCommand())
+	return cmd
+}
+
+// newVersionCommand 构造 version 子命令:输出版本三要素,不播横幅、不进 REPL。
+func newVersionCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "输出版本号与构建信息",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			fmt.Fprintf(cmd.OutOrStdout(), "devcode v%s (%s, %s)\n", Version, Commit, runtime.Version())
+			return nil
+		},
+	}
+}
+
+// executeCommand 执行根命令并返回进程退出码:失败时错误以迁移前的 ✗ 前缀格式写入 stderr。
+func executeCommand(cmd *cobra.Command, stderr io.Writer) int {
+	if err := cmd.Execute(); err != nil {
+		fmt.Fprintf(stderr, "✗ %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func main() {
-	var (
-		continueLatest = flag.Bool("c", false, "恢复最近一次会话")
-		resumeID        = flag.String("r", "", "恢复指定 id 的会话(id 见启动横幅)")
-	)
-	flag.Parse()
+	deps := rootDeps{stdout: os.Stdout, stderr: os.Stderr, runREPL: startREPL}
+	os.Exit(executeCommand(newRootCommand(deps), deps.stderr))
+}
+
+// startREPL 承载根命令默认路径的全部装配与启动:配置加载 → 横幅 → 会话 → REPL。
+// 后续工单的欢迎动画插在横幅位置(--no-logo 时跳过);错误交由 executeCommand 统一以 ✗ 前缀输出。
+func startREPL(opts runOptions) error {
 	// 配置加载:全局 TOML(~/.devcode/config.toml)、项目 TOML(<workdir>/.devcode/config.toml,
 	// 跟随 DEV_CODE_WORKDIR 解析出的工作目录)与环境变量合并;文件严格校验,出错即退出。
 	globalPath := globalConfigPath()
@@ -45,8 +122,7 @@ func main() {
 	eff, err := config.Load(globalPath, projectPath)
 	if err != nil {
 		// 错误文案自带出错文件的路径与原因(config 包提供)。
-		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	cfg := eff.Config
 
@@ -57,16 +133,11 @@ func main() {
 		fmt.Println(line)
 	}
 	if cfg.APIKey == "" {
-		fmt.Fprintln(os.Stderr, "✗ 未设置 API key,请设置环境变量 DEV_CODE_API_KEY(或 ANTHROPIC_API_KEY)")
-		os.Exit(1)
-	}
-	if *resumeID != "" && *continueLatest {
-		fmt.Fprintln(os.Stderr, "✗ -c 与 -r 不能同时使用")
-		os.Exit(1)
+		return errors.New("未设置 API key,请设置环境变量 DEV_CODE_API_KEY(或 ANTHROPIC_API_KEY)")
 	}
 
 	// 会话持久化:默认新会话;-c 恢复最近,-r 恢复指定 id(ADR-0004)。
-	sess, store, resumed := openSession(cfg, *resumeID, *continueLatest)
+	sess, store, resumed := openSession(cfg, opts.resumeID, opts.continueLatest)
 	if store != nil {
 		defer store.Close()
 	}
@@ -140,9 +211,9 @@ func main() {
 		Out:     os.Stdout,
 	})
 	if err := r.Run(ctx); err != nil && err != context.Canceled {
-		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
-		os.Exit(1)
+		return err
 	}
+	return nil
 }
 
 // globalConfigPath 返回全局配置文件路径 ~/.devcode/config.toml;
