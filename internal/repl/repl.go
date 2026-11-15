@@ -169,11 +169,21 @@ func (r *REPL) handleConfig() {
 	fmt.Fprint(r.out, renderTable(headers, r.configRows()))
 }
 
+// sourceLabels 把来源标记映射为 /config 表格的中文展示文案;
+// Source 常量只作标识,面向用户的文案在本包解耦,不直接复用标识串。
+var sourceLabels = map[config.Source]string{
+	config.SourceEnv:     "env",
+	config.SourceProject: "项目",
+	config.SourceGlobal:  "全局",
+	config.SourceCwd:     "当前目录",
+	config.SourceDefault: "默认",
+}
+
 // configRows 汇总 /config 表格的行:7 个可配置键 + workdir,
 // 值取生效配置(空字段显示 (未设置)),来源取来源标记;api_key 遮盖后再展示。
 func (r *REPL) configRows() [][3]string {
 	cfg, src := r.eff.Config, r.eff.Sources
-	source := func(key string) string { return string(src[key]) }
+	source := func(key string) string { return sourceLabels[src[key]] }
 	display := func(key, val string) string {
 		if val == "" {
 			return "(未设置)"

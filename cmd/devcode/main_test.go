@@ -107,14 +107,15 @@ func TestProjectConfigPath(t *testing.T) {
 	}
 }
 
-// 行为:workdir 解析跟随 DEV_CODE_WORKDIR,未设置时回落当前目录(.)。
+// 行为:workdir 解析跟随 DEV_CODE_WORKDIR,未设置时回落当前目录(.)
+// (config.WorkdirFromEnv 是 config 包导出的唯一实现,项目配置发现位置跟随它)。
 func TestWorkdirFromEnv(t *testing.T) {
 	t.Setenv("DEV_CODE_WORKDIR", filepath.Join("D:", "repos", "demo"))
-	if got := workdirFromEnv(); got != filepath.Join("D:", "repos", "demo") {
+	if got := config.WorkdirFromEnv(); got != filepath.Join("D:", "repos", "demo") {
 		t.Fatalf("应读取 DEV_CODE_WORKDIR,实际 %q", got)
 	}
 	t.Setenv("DEV_CODE_WORKDIR", "")
-	if got := workdirFromEnv(); got != "." {
+	if got := config.WorkdirFromEnv(); got != "." {
 		t.Fatalf("未设置应回落当前目录,实际 %q", got)
 	}
 }

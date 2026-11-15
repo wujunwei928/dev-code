@@ -9,20 +9,21 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// Source 标记配置字段值的来源层级。
+// Source 标记配置字段值的来源层级;值只作程序标识(比较、映射键),
+// 面向用户的展示文案由消费方(如 repl 的 /config)自行映射,不直接复用标识串。
 type Source string
 
 const (
 	// SourceEnv 环境变量(DEV_CODE_* 或 ANTHROPIC_*)。
 	SourceEnv Source = "env"
 	// SourceProject 项目配置文件 <workdir>/.devcode/config.toml。
-	SourceProject Source = "项目"
+	SourceProject Source = "project"
 	// SourceGlobal 全局配置文件 ~/.devcode/config.toml。
-	SourceGlobal Source = "全局"
+	SourceGlobal Source = "global"
 	// SourceCwd 当前目录(workdir 的缺省语义)。
-	SourceCwd Source = "当前目录"
+	SourceCwd Source = "cwd"
 	// SourceDefault 内置默认值。
-	SourceDefault Source = "默认"
+	SourceDefault Source = "default"
 )
 
 // 配置字段名,即 Sources 映射的键;与配置文件的平铺键一致(workdir 不进配置文件)。
@@ -62,48 +63,56 @@ func Load(globalPath, projectPath string) (Effective, error) {
 		if layer.path == "" {
 			continue
 		}
-		fc, present, absent, err := loadFile(layer.path)
+		fl, err := loadFile(layer.path)
 		if err != nil {
 			return Effective{}, err
 		}
-		if absent {
+		if fl.absent {
 			continue // 文件不存在:静默跳过该层
 		}
-		if layer.src == SourceProject && present[KeyAPIKey] {
+		if layer.src == SourceProject && fl.present[KeyAPIKey] {
 			// 项目配置防密钥入库:api_key 只允许写进全局配置(本机个人文件)或环境变量;
 			// 出现即错,含显式空串——不提供「空串=清空」的旁路,密钥语义只属于全局层与环境变量。
 			return Effective{}, fmt.Errorf(
 				"配置文件错误 %s: 项目配置不允许设置 api_key(防密钥入库);请改用全局配置文件或环境变量 DEV_CODE_API_KEY(或 ANTHROPIC_API_KEY)",
 				layer.path)
 		}
-		eff.applyFile(fc, present, layer.src)
+		eff.applyFile(fl, layer.src)
 	}
 	return eff, nil
 }
 
+// fileLayer 是一层配置文件的解析结果:值与实际出现的键捆在一起传递;
+// absent 表示文件不存在(调用方静默跳过该层),此时其余字段为零值。
+type fileLayer struct {
+	values  fileValues
+	present map[string]bool
+	absent  bool
+}
+
 // loadFile 读取并校验单个配置文件:语法错误(库自带行号)、未知键、非法值、
 // 存在但不可读(权限/IO)均返回错误,错误文案带文件路径;文件不存在时 absent 为 true(静默跳过)。
-func loadFile(path string) (fc fileValues, present map[string]bool, absent bool, err error) {
+func loadFile(path string) (fileLayer, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fileValues{}, nil, true, nil
+			return fileLayer{absent: true}, nil
 		}
-		return fileValues{}, nil, false, fmt.Errorf("配置文件错误 %s: %w", path, err)
+		return fileLayer{}, fmt.Errorf("配置文件错误 %s: %w", path, err)
 	}
 	var vals fileValues
 	md, err := toml.Decode(string(data), &vals)
 	if err != nil {
-		return fileValues{}, nil, false, fmt.Errorf("配置文件错误 %s: %w", path, err) // 语法/类型错误,文案自带行号(库提供)
+		return fileLayer{}, fmt.Errorf("配置文件错误 %s: %w", path, err) // 语法/类型错误,文案自带行号(库提供)
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
-		return fileValues{}, nil, false, fmt.Errorf("配置文件错误 %s: %w", path, unknownKeyError(undecoded))
+		return fileLayer{}, fmt.Errorf("配置文件错误 %s: %w", path, unknownKeyError(undecoded))
 	}
-	present = presentKeys(md.Keys())
+	present := presentKeys(md.Keys())
 	if err := validateFile(vals, present); err != nil {
-		return fileValues{}, nil, false, fmt.Errorf("配置文件错误 %s: %w", path, err)
+		return fileLayer{}, fmt.Errorf("配置文件错误 %s: %w", path, err)
 	}
-	return vals, present, false, nil
+	return fileLayer{values: vals, present: present}, nil
 }
 
 // fileKeys 是配置文件允许的全部键,供未知键报错提示。
@@ -158,12 +167,13 @@ func validateFile(fc fileValues, present map[string]bool) error {
 
 // applyFile 把一层文件值并入生效配置:env 或更高文件层已确定的字段保留,
 // 其余字段采用本层值并标记来源为该层(调用序先全局后项目,即项目覆盖全局)。
-func (eff *Effective) applyFile(fc fileValues, present map[string]bool, src Source) {
+func (eff *Effective) applyFile(fl fileLayer, src Source) {
 	// taken 报告字段是否已被更高层确定:env 永远最高;项目层只应用一次,出现即项目层已定。
 	taken := func(key string) bool {
 		s := eff.Sources[key]
 		return s == SourceEnv || s == SourceProject
 	}
+	fc, present := fl.values, fl.present
 	setStr := func(key string, dst *string, val string) {
 		if present[key] && !taken(key) {
 			*dst = val

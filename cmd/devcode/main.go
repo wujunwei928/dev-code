@@ -36,7 +36,7 @@ func main() {
 	// 配置加载:全局 TOML(~/.devcode/config.toml)、项目 TOML(<workdir>/.devcode/config.toml,
 	// 跟随 DEV_CODE_WORKDIR 解析出的工作目录)与环境变量合并;文件严格校验,出错即退出。
 	globalPath := globalConfigPath()
-	projectPath := projectConfigPath(workdirFromEnv())
+	projectPath := projectConfigPath(config.WorkdirFromEnv())
 	// 首次引导(B2):全局配置文件缺席时写入全注释模板;项目配置不自动生成(入库是用户显式意愿)。
 	// 生成失败不致命:打一行 ⚠ 后照常启动(对齐会话持久化的降级惯例)。
 	if err := config.EnsureTemplate(globalPath); err != nil {
@@ -153,15 +153,6 @@ func globalConfigPath() string {
 		return ""
 	}
 	return filepath.Join(home, ".devcode", "config.toml")
-}
-
-// workdirFromEnv 解析工作目录:DEV_CODE_WORKDIR 优先,否则当前目录 "."
-// (与 config 包的 workdir 语义一致,项目配置的发现位置跟随它)。
-func workdirFromEnv() string {
-	if wd := os.Getenv("DEV_CODE_WORKDIR"); wd != "" {
-		return wd
-	}
-	return "."
 }
 
 // projectConfigPath 返回项目配置文件路径 <workdir>/.devcode/config.toml;
