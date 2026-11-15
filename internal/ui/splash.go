@@ -78,18 +78,56 @@ func RenderFrame(d Data, width int) string {
 // 终端自动降级(truecolor→256→16→单色),本包不做手工环境变量判断。
 func renderFrame(d Data, width int, r *lipgloss.Renderer) string {
 	var b strings.Builder
+	for _, line := range frameLines(d, width, r, "") {
+		b.WriteString(line + "\n")
+	}
+	return b.String()
+}
+
+// frameLines 组成画面的逐行文本(已带样式,不含行尾换行):帧头(logo + 版本行,
+// 窄终端降级为单行纯文本)+ 状态行 + 提示行。reveal 动画按该行序逐行浮现;
+// pendingSessionLine 非空时占据会话行位置(恢复进行中的 spinner 行)。
+func frameLines(d Data, width int, r *lipgloss.Renderer, pendingSessionLine string) []string {
+	var lines []string
 	if width < logoWidth {
 		// 窄终端:帧头降级为单行纯文本(无样式),状态行照常。
-		b.WriteString("devcode v" + d.Version + "\n")
+		lines = append(lines, "devcode v"+d.Version)
 	} else {
 		for i, line := range logoLines {
-			b.WriteString(gradientStyle(r, i).Render(line) + "\n")
+			lines = append(lines, gradientStyle(r, i).Render(line))
 		}
-		b.WriteString(r.NewStyle().Bold(true).Render("devcode v"+d.Version) + "\n")
+		lines = append(lines, r.NewStyle().Bold(true).Render("devcode v"+d.Version))
 	}
-	b.WriteString(frameStatus(d))
-	b.WriteString(r.NewStyle().Faint(true).Render(hintLine) + "\n")
-	return b.String()
+	lines = append(lines, statusLines(d, pendingSessionLine)...)
+	lines = append(lines, r.NewStyle().Faint(true).Render(hintLine))
+	return lines
+}
+
+// statusLines 拼装状态行(无样式):provider/model/mode 固定,config/session/警告/
+// 首跑提示可选。session 有值时输出会话行,否则 pendingSessionLine 非空时以其占位
+// (并行恢复未完成时浮现的 spinner 行);两者都空则该位置不出现行。
+func statusLines(d Data, pendingSessionLine string) []string {
+	lines := []string{
+		"provider: " + d.Provider,
+		"model:    " + d.Model,
+		"mode:     " + d.Mode,
+	}
+	if d.Config != "" {
+		lines = append(lines, "config:   "+d.Config)
+	}
+	switch {
+	case d.Session != "":
+		lines = append(lines, "session:  "+d.Session)
+	case pendingSessionLine != "":
+		lines = append(lines, pendingSessionLine)
+	}
+	if d.Warning != "" {
+		lines = append(lines, "⚠ "+d.Warning)
+	}
+	if d.FirstRun != "" {
+		lines = append(lines, d.FirstRun)
+	}
+	return lines
 }
 
 // gradientStyle 生成 logo 第 i 行的 cyan→magenta 渐变前景色(按行线性插值,
@@ -100,23 +138,17 @@ func gradientStyle(r *lipgloss.Renderer, i int) lipgloss.Style {
 		uint8(math.Round(255*t)), uint8(math.Round(255*(1-t))))))
 }
 
-// frameStatus 拼装状态行:provider/model/mode 固定,config/session/警告/首跑提示可选。
-func frameStatus(d Data) string {
-	var b strings.Builder
-	b.WriteString("provider: " + d.Provider + "\n")
-	b.WriteString("model:    " + d.Model + "\n")
-	b.WriteString("mode:     " + d.Mode + "\n")
+// sessionSlotIndex 返回会话行(及恢复中的 spinner 行)在画面行列表中的下标:
+// 帧头行数 + provider/model/mode 固定三行 + config 行(存在时)。动画在会话行
+// 异步出现时用它判定是否需要推进 reveal 前沿。
+func sessionSlotIndex(d Data, width int) int {
+	head := 1 // 窄终端单行帧头
+	if width >= logoWidth {
+		head = len(logoLines) + 1
+	}
+	idx := head + 3
 	if d.Config != "" {
-		b.WriteString("config:   " + d.Config + "\n")
+		idx++
 	}
-	if d.Session != "" {
-		b.WriteString("session:  " + d.Session + "\n")
-	}
-	if d.Warning != "" {
-		b.WriteString("⚠ " + d.Warning + "\n")
-	}
-	if d.FirstRun != "" {
-		b.WriteString(d.FirstRun + "\n")
-	}
-	return b.String()
+	return idx
 }

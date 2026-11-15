@@ -109,9 +109,12 @@ func main() {
 }
 
 // startREPL 承载根命令默认路径的全部装配与启动:
-// 硬错误段(模板生成 → 配置校验 → api_key → 会话恢复)在任何画面之前同步执行,
-// 失败走纯文本 stderr + 非零退出、完全不构造 bubbletea;随后按 TTY 分流
-// 欢迎定格帧(internal/ui)或迁移前的纯文本横幅;错误交由 executeCommand 统一以 ✗ 前缀输出。
+// 硬错误段(模板生成 → 配置校验 → api_key)在任何画面之前同步执行,
+// 失败走纯文本 stderr + 非零退出、完全不构造 bubbletea;随后按 TTY 分流——
+// stdout/stdin 皆为终端且未指定 --no-logo 时播欢迎动画(internal/ui),会话恢复与动画
+// 并行执行(恢复超过约 300ms 浮现 spinner,完成后会话行异步填充,硬上限 2.5s 兜底);
+// 其余(管道/重定向/CI、--no-logo)保持迁移前行为:会话恢复同步完成后打纯文本横幅。
+// 错误交由 executeCommand 统一以 ✗ 前缀输出。
 func startREPL(opts runOptions) error {
 	// 配置加载:全局 TOML(~/.devcode/config.toml)、项目 TOML(<workdir>/.devcode/config.toml,
 	// 跟随 DEV_CODE_WORKDIR 解析出的工作目录)与环境变量合并;文件严格校验,出错即退出。
@@ -134,38 +137,73 @@ func startREPL(opts runOptions) error {
 		return errors.New("未设置 API key,请设置环境变量 DEV_CODE_API_KEY(或 ANTHROPIC_API_KEY)")
 	}
 
-	// 会话持久化:默认新会话;-c 恢复最近,-r 恢复指定 id(ADR-0004)。
-	// 恢复失败是硬错误(openSession 内 ✗ + 退出),须在画面之前完成,画面才能带上会话行。
-	sess, store, resumed := openSession(cfg, opts.resumeID, opts.continueLatest)
-	if store != nil {
-		defer store.Close()
-	}
-
-	// 欢迎画面信息与迁移前横幅同源:纯文本横幅与定格帧共用一套值级装配。
+	// 欢迎画面信息与迁移前横幅同源:纯文本横幅与动画帧共用一套值级装配。
+	// 会话行与警告由并行恢复异步填充(动画路径)或在同步恢复后填充(纯文本路径)。
 	data := ui.Data{
 		Version:  Version,
 		Provider: cfg.BaseURL,
 		Model:    cfg.Model,
 		Mode:     cfg.PermissionMode,
 		Config:   configSources(fileExists(globalPath), fileExists(projectPath)),
-		Session:  sessionLine(resumed, store, sess),
-	}
-	if resumed {
-		data.Warning = workdirWarning(cfg.Workdir, store.Meta().Workdir)
 	}
 	if firstRun {
 		data.FirstRun = "首次运行:已生成全局配置模板 " + globalPath
 	}
 
-	// 分流:stdout 与 stdin 皆为终端且未指定 --no-logo 时播定格帧(bubbletea);
-	// 其余(管道/重定向/CI、--no-logo)走迁移前格式的纯文本横幅,无 ANSI 转义。
-	if ui.UseSplash(ui.IsTTY(os.Stdout), ui.IsTTY(os.Stdin), opts.noLogo) {
-		if err := ui.ShowSplash(data, os.Stdout); err != nil {
+	var (
+		sess    *session.Session
+		store   *session.Store
+		resumed bool
+	)
+	splash := ui.UseSplash(ui.IsTTY(os.Stdout), ui.IsTTY(os.Stdin), opts.noLogo)
+	if splash {
+		// 会话恢复与动画并行(PRD 加载时序):恢复结果走两条带缓冲通道——
+		// 值级行给画面异步填充,完整会话(或硬错误)在动画退出后交给本 goroutine。
+		// 硬错误(如 -r 指定不存在的 id)统一在动画退出、终端恢复后以 ✗ 输出。
+		resultCh := make(chan splashRestore, 1)
+		lineCh := make(chan ui.RestoreInfo, 1)
+		go func() {
+			r := splashRestore{}
+			r.sess, r.store, r.resumed, r.err = openSession(cfg, opts.resumeID, opts.continueLatest)
+			line := ui.RestoreInfo{}
+			if r.err == nil {
+				line.Session = sessionLine(r.resumed, r.store, r.sess)
+				if r.resumed {
+					line.Warning = workdirWarning(cfg.Workdir, r.store.Meta().Workdir)
+				}
+			}
+			lineCh <- line
+			resultCh <- r
+		}()
+		splashErr := ui.ShowSplash(data, lineCh, os.Stdin, os.Stdout)
+		// 兜底等待恢复完成:REPL 需要会话;回退横幅也要求会话行完整。
+		r := <-resultCh
+		if r.err != nil {
+			// 硬错误语义与迁移前一致:✗ 前缀 + 非零退出(经 executeCommand)。
+			return r.err
+		}
+		if r.store != nil {
+			defer r.store.Close()
+		}
+		sess, store, resumed = r.sess, r.store, r.resumed
+		fillRestoreData(&data, resumed, store, sess, cfg.Workdir)
+		if splashErr != nil {
 			// 画面异常不阻断 REPL:告警后回退纯文本横幅(同首次引导的降级惯例)。
-			fmt.Fprintf(os.Stderr, "⚠ 欢迎画面异常,已回退纯文本横幅: %v\n", err)
+			fmt.Fprintf(os.Stderr, "⚠ 欢迎画面异常,已回退纯文本横幅: %v\n", splashErr)
 			fmt.Fprint(os.Stdout, ui.PlainBanner(data))
 		}
 	} else {
+		// 会话持久化:默认新会话;-c 恢复最近,-r 恢复指定 id(ADR-0004)。
+		// 恢复失败是硬错误,在画面之前完成,横幅带上会话行。
+		var err error
+		sess, store, resumed, err = openSession(cfg, opts.resumeID, opts.continueLatest)
+		if err != nil {
+			return err
+		}
+		if store != nil {
+			defer store.Close()
+		}
+		fillRestoreData(&data, resumed, store, sess, cfg.Workdir)
 		fmt.Fprint(os.Stdout, ui.PlainBanner(data))
 	}
 
@@ -247,29 +285,47 @@ func projectConfigPath(workdir string) string {
 	return filepath.Join(workdir, ".devcode", "config.toml")
 }
 
-// openSession 按旗标解析会话:默认新建;-c 恢复最近;-r 恢复指定 id;失败时退出。
-func openSession(cfg config.Config, resumeID string, continueLatest bool) (*session.Session, *session.Store, bool) {
+// openSession 按旗标解析会话:默认新建;-c 恢复最近;-r 恢复指定 id。
+// 解析/恢复失败是硬错误,返回错误由调用方以 ✗ + 非零退出处理(不在此直接退出:
+// 动画路径的恢复在 goroutine 中执行,退出须发生在 bubbletea 交还终端之后)。
+// 持久化创建失败不炸会话:降级为内存会话并告警(同运行中写盘失败的降级语义)。
+func openSession(cfg config.Config, resumeID string, continueLatest bool) (*session.Session, *session.Store, bool, error) {
 	dir := session.SessionsDir(cfg.Workdir)
 	path, err := resolveResumePath(dir, resumeID, continueLatest)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
-		os.Exit(1)
+		return nil, nil, false, err
 	}
 	if path == "" {
 		sess, store, err := session.NewPersisted(dir, cfg.Model, cfg.Workdir)
 		if err != nil {
-			// 创建失败不炸会话:降级为内存会话并告警(同运行中写盘失败的降级语义)。
 			fmt.Fprintf(os.Stderr, "⚠ 创建会话文件失败,已降级为内存会话: %v\n", err)
-			return session.New(), nil, false
+			return session.New(), nil, false, nil
 		}
-		return sess, store, false
+		return sess, store, false, nil
 	}
 	sess, store, err := session.Resume(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "✗ 恢复会话失败: %v\n", err)
-		os.Exit(1)
+		return nil, nil, false, fmt.Errorf("恢复会话失败: %v", err)
 	}
-	return sess, store, true
+	return sess, store, true, nil
+}
+
+// splashRestore 汇集并行会话恢复的完整结果:动画退出后交给 REPL 装配;
+// err 为恢复硬错误(非 nil 时其余字段为零值,调用方以 ✗ + 非零退出处理)。
+type splashRestore struct {
+	sess    *session.Session
+	store   *session.Store
+	resumed bool
+	err     error
+}
+
+// fillRestoreData 把会话恢复结果填进欢迎画面信息(会话行与工作目录不一致警告):
+// 纯文本横幅路径在同步恢复后填充,动画路径在并行恢复完成后填充(会话行异步出现)。
+func fillRestoreData(data *ui.Data, resumed bool, store *session.Store, sess *session.Session, workdir string) {
+	data.Session = sessionLine(resumed, store, sess)
+	if resumed {
+		data.Warning = workdirWarning(workdir, store.Meta().Workdir)
+	}
 }
 
 // resolveResumePath 决定要恢复的会话文件路径;空路径表示新建会话。

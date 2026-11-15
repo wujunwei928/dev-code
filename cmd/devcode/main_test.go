@@ -180,7 +180,8 @@ func TestSessionLine(t *testing.T) {
 	}
 }
 
-// 行为:会话文件创建失败不退出——降级为内存会话并继续可用。
+// 行为:会话文件创建失败不退出——降级为内存会话并继续可用;解析失败返回硬错误
+// (调用方以 ✗ + 非零退出处理),不在此直接退出(动画路径的退出须在终端恢复之后)。
 func TestOpenSessionDegradesWhenCreateFails(t *testing.T) {
 	// workdir 指向普通文件,sessions 目录无法创建。
 	tmp := t.TempDir()
@@ -188,12 +189,20 @@ func TestOpenSessionDegradesWhenCreateFails(t *testing.T) {
 	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sess, store, resumed := openSession(config.Config{Workdir: file, Model: "m"}, "", false)
-	if resumed || store != nil || sess == nil || sess.Len() != 0 {
-		t.Fatalf("创建失败应降级内存会话: resumed=%v store=%v", resumed, store)
+	sess, store, resumed, err := openSession(config.Config{Workdir: file, Model: "m"}, "", false)
+	if err != nil || resumed || store != nil || sess == nil || sess.Len() != 0 {
+		t.Fatalf("创建失败应降级内存会话: err=%v resumed=%v store=%v", err, resumed, store)
 	}
 	sess.AppendUser("hi")
 	if sess.Len() != 1 {
 		t.Fatalf("降级会话应可继续使用: %d", sess.Len())
+	}
+	// 解析失败返回错误而非退出。
+	if _, _, _, err = openSession(config.Config{Workdir: tmp}, "nope", false); err == nil {
+		t.Fatal("不存在的会话 id 应返回错误")
+	}
+	if _, _, _, err = openSession(config.Config{Workdir: tmp}, "", true); err == nil ||
+		!strings.Contains(err.Error(), "没有可恢复") {
+		t.Fatalf("无可恢复会话应返回错误,实际 %v", err)
 	}
 }
