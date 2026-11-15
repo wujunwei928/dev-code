@@ -27,6 +27,7 @@ import (
 	"github.com/wujunwei928/dev-code/internal/subagent"
 	"github.com/wujunwei928/dev-code/internal/todo"
 	"github.com/wujunwei928/dev-code/internal/tool"
+	"github.com/wujunwei928/dev-code/internal/ui"
 )
 
 // 版本三要素之版本号与提交哈希:构建时经 -ldflags "-X main.Version=... -X main.Commit=..." 注入,
@@ -107,8 +108,10 @@ func main() {
 	os.Exit(executeCommand(newRootCommand(deps), deps.stderr))
 }
 
-// startREPL 承载根命令默认路径的全部装配与启动:配置加载 → 横幅 → 会话 → REPL。
-// 后续工单的欢迎动画插在横幅位置(--no-logo 时跳过);错误交由 executeCommand 统一以 ✗ 前缀输出。
+// startREPL 承载根命令默认路径的全部装配与启动:
+// 硬错误段(模板生成 → 配置校验 → api_key → 会话恢复)在任何画面之前同步执行,
+// 失败走纯文本 stderr + 非零退出、完全不构造 bubbletea;随后按 TTY 分流
+// 欢迎定格帧(internal/ui)或迁移前的纯文本横幅;错误交由 executeCommand 统一以 ✗ 前缀输出。
 func startREPL(opts runOptions) error {
 	// 配置加载:全局 TOML(~/.devcode/config.toml)、项目 TOML(<workdir>/.devcode/config.toml,
 	// 跟随 DEV_CODE_WORKDIR 解析出的工作目录)与环境变量合并;文件严格校验,出错即退出。
@@ -116,8 +119,10 @@ func startREPL(opts runOptions) error {
 	projectPath := projectConfigPath(config.WorkdirFromEnv())
 	// 首次引导(B2):全局配置文件缺席时写入全注释模板;项目配置不自动生成(入库是用户显式意愿)。
 	// 生成失败不致命:打一行 ⚠ 后照常启动(对齐会话持久化的降级惯例)。
+	firstRun := globalPath != "" && !fileExists(globalPath)
 	if err := config.EnsureTemplate(globalPath); err != nil {
 		fmt.Fprintf(os.Stderr, "⚠ 全局配置模板生成失败,已跳过引导: %v\n", err)
+		firstRun = false
 	}
 	eff, err := config.Load(globalPath, projectPath)
 	if err != nil {
@@ -125,33 +130,43 @@ func startREPL(opts runOptions) error {
 		return err
 	}
 	cfg := eff.Config
-
-	// 查看当前生效的 Provider、模型与权限模式;配置文件至少一个存在时追加 config 行。
-	fmt.Printf("dev-code | provider: %s\n          | model:    %s\n          | mode:     %s\n",
-		cfg.BaseURL, cfg.Model, cfg.PermissionMode)
-	if line := configBannerLine(fileExists(globalPath), fileExists(projectPath)); line != "" {
-		fmt.Println(line)
-	}
 	if cfg.APIKey == "" {
 		return errors.New("未设置 API key,请设置环境变量 DEV_CODE_API_KEY(或 ANTHROPIC_API_KEY)")
 	}
 
 	// 会话持久化:默认新会话;-c 恢复最近,-r 恢复指定 id(ADR-0004)。
+	// 恢复失败是硬错误(openSession 内 ✗ + 退出),须在画面之前完成,画面才能带上会话行。
 	sess, store, resumed := openSession(cfg, opts.resumeID, opts.continueLatest)
 	if store != nil {
 		defer store.Close()
 	}
+
+	// 欢迎画面信息与迁移前横幅同源:纯文本横幅与定格帧共用一套值级装配。
+	data := ui.Data{
+		Version:  Version,
+		Provider: cfg.BaseURL,
+		Model:    cfg.Model,
+		Mode:     cfg.PermissionMode,
+		Config:   configSources(fileExists(globalPath), fileExists(projectPath)),
+		Session:  sessionLine(resumed, store, sess),
+	}
 	if resumed {
-		meta := store.Meta()
-		fmt.Printf("          | session:  已恢复 %s（%d 条消息，创建于 %s）\n",
-			meta.ID, sess.Len(), meta.CreatedAt.Format("2006-01-02 15:04:05"))
-		if warn := workdirWarning(cfg.Workdir, meta.Workdir); warn != "" {
-			fmt.Printf("          ⚠ %s\n", warn)
+		data.Warning = workdirWarning(cfg.Workdir, store.Meta().Workdir)
+	}
+	if firstRun {
+		data.FirstRun = "首次运行:已生成全局配置模板 " + globalPath
+	}
+
+	// 分流:stdout 与 stdin 皆为终端且未指定 --no-logo 时播定格帧(bubbletea);
+	// 其余(管道/重定向/CI、--no-logo)走迁移前格式的纯文本横幅,无 ANSI 转义。
+	if ui.UseSplash(ui.IsTTY(os.Stdout), ui.IsTTY(os.Stdin), opts.noLogo) {
+		if err := ui.ShowSplash(data, os.Stdout); err != nil {
+			// 画面异常不阻断 REPL:告警后回退纯文本横幅(同首次引导的降级惯例)。
+			fmt.Fprintf(os.Stderr, "⚠ 欢迎画面异常,已回退纯文本横幅: %v\n", err)
+			fmt.Fprint(os.Stdout, ui.PlainBanner(data))
 		}
-	} else if store != nil {
-		fmt.Printf("          | session:  %s\n", store.Meta().ID)
 	} else {
-		fmt.Println("          | session:  内存会话（持久化不可用）")
+		fmt.Fprint(os.Stdout, ui.PlainBanner(data))
 	}
 
 	// 单一输入读取者供 REPL 与审批共享，取消审批不会留下竞争下一条输入的读取者。
@@ -276,20 +291,35 @@ func resolveResumePath(dir, resumeID string, continueLatest bool) (string, error
 	return "", nil
 }
 
-// configBannerLine 拼装启动横幅的 config 行:至少一个配置文件存在时报告加载情况
-// (全局 + 项目 / 仅其一);都不存在返回空串,调用方不追加该行。
+// configSources 拼装配置加载情况的值级文案:至少一个配置文件存在时报告加载情况
+// (全局 + 项目 / 仅其一);都不存在返回空串,该行不显示。
 // 语义是「文件已进入加载链」——B2 首次引导后全局文件恒存在,横幅恒显示「全局」属预期,
-// 逐项来源以 /config 为准。
-func configBannerLine(global, project bool) string {
+// 逐项来源以 /config 为准。横幅对齐前缀由 internal/ui 的渲染函数负责。
+func configSources(global, project bool) string {
 	switch {
 	case global && project:
-		return "          | config:  全局 + 项目"
+		return "全局 + 项目"
 	case global:
-		return "          | config:  全局"
+		return "全局"
 	case project:
-		return "          | config:  项目"
+		return "项目"
 	default:
 		return ""
+	}
+}
+
+// sessionLine 拼装会话状态行的值级文案:恢复会话、新建持久会话、内存降级三态,
+// 文案与迁移前横幅逐字一致;纯文本横幅与定格帧共用此装配。
+func sessionLine(resumed bool, store *session.Store, sess *session.Session) string {
+	switch {
+	case resumed:
+		meta := store.Meta()
+		return fmt.Sprintf("已恢复 %s（%d 条消息，创建于 %s）",
+			meta.ID, sess.Len(), meta.CreatedAt.Format("2006-01-02 15:04:05"))
+	case store != nil:
+		return store.Meta().ID
+	default:
+		return "内存会话（持久化不可用）"
 	}
 }
 

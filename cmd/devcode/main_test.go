@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/wujunwei928/dev-code/internal/config"
 	"github.com/wujunwei928/dev-code/internal/repl"
+	"github.com/wujunwei928/dev-code/internal/session"
 )
 
 func TestTerminalApproval_CancelThenNewPrompt(t *testing.T) {
@@ -120,23 +122,61 @@ func TestWorkdirFromEnv(t *testing.T) {
 	}
 }
 
-// 行为:横幅 config 行纯函数三态——两个文件都在显示「全局 + 项目」,仅其一显示单侧,
-// 都不存在返回空串(不追加该行);语义是「文件已进入加载链」,逐项来源以 /config 为准。
-func TestConfigBannerLine(t *testing.T) {
+// 行为:configSources 是配置加载情况的值级三态——两个文件都在显示「全局 + 项目」,
+// 仅其一显示单侧,都不存在返回空串(该行不显示);语义是「文件已进入加载链」,
+// 逐项来源以 /config 为准。纯文本横幅与定格帧共用此装配。
+func TestConfigSources(t *testing.T) {
 	cases := []struct {
-		name          string
+		name         string
 		global, proj bool
-		want          string
+		want         string
 	}{
-		{"全局+项目", true, true, "          | config:  全局 + 项目"},
-		{"仅全局", true, false, "          | config:  全局"},
-		{"仅项目", false, true, "          | config:  项目"},
+		{"全局+项目", true, true, "全局 + 项目"},
+		{"仅全局", true, false, "全局"},
+		{"仅项目", false, true, "项目"},
 		{"都没有", false, false, ""},
 	}
 	for _, tc := range cases {
-		if got := configBannerLine(tc.global, tc.proj); got != tc.want {
+		if got := configSources(tc.global, tc.proj); got != tc.want {
 			t.Errorf("%s: 期望 %q,实际 %q", tc.name, tc.want, got)
 		}
+	}
+}
+
+// 行为:sessionLine 三态——恢复会话显示「已恢复 <id>（N 条消息，创建于 <ts>）」,
+// 新持久会话显示 id,持久化降级显示内存会话提示;文案与迁移前横幅逐字一致,
+// 供纯文本横幅与定格帧共用装配。
+func TestSessionLine(t *testing.T) {
+	dir := t.TempDir()
+	// 新持久会话。
+	sess, store, err := session.NewPersisted(dir, "glm-4.6", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.AppendUser("hi")
+	sess.AppendUser("again")
+	if got := sessionLine(false, store, sess); got != store.Meta().ID {
+		t.Fatalf("新会话应显示 id: 期望 %q,实际 %q", store.Meta().ID, got)
+	}
+	// 恢复会话:落盘后重开,恢复行带消息数与创建时间。
+	path := filepath.Join(dir, store.Meta().ID+".jsonl")
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rsess, rstore, err := session.Resume(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rstore.Close()
+	meta := rstore.Meta()
+	want := fmt.Sprintf("已恢复 %s（%d 条消息，创建于 %s）",
+		meta.ID, rsess.Len(), meta.CreatedAt.Format("2006-01-02 15:04:05"))
+	if got := sessionLine(true, rstore, rsess); got != want {
+		t.Fatalf("恢复会话行: 期望 %q,实际 %q", want, got)
+	}
+	// 持久化降级。
+	if got := sessionLine(false, nil, session.New()); got != "内存会话（持久化不可用）" {
+		t.Fatalf("降级会话行: 实际 %q", got)
 	}
 }
 

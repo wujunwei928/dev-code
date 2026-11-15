@@ -1,0 +1,122 @@
+// Package ui 承载启动欢迎画面:TTY 下经 bubbletea 渲染定格帧(logo 渐变、窄终端降级),
+// 非 TTY/降级路径提供现有格式的纯文本横幅。REPL 主体不感知本包,零改动。
+package ui
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+)
+
+// Data 欢迎画面的信息载体,定格帧与纯文本横幅共用;可选字段为空串时对应行不显示。
+// 由 cmd 层从配置与会话装配,本包不依赖 config/session,保持 TUI 层独立。
+type Data struct {
+	Version  string // 构建版本(ldflags 注入,默认 dev)
+	Provider string // API 端点
+	Model    string // 模型名
+	Mode     string // 权限模式
+	Config   string // 配置加载情况(「全局 + 项目」等);空串省略该行
+	Session  string // 会话行(id / 已恢复 / 内存降级);空串省略该行
+	Warning  string // 工作目录不一致警告;空串省略该行
+	FirstRun string // 首次运行模板生成提示;空串省略该行
+}
+
+// logoGlyphs 组成 devcode 字样的字形:每列一个字形,4 行等高、每行等宽(含留白)。
+// 拼接后 46 列,作为窄终端降级的宽度阈值(PRD: 约 40 列小型字体)。
+var logoGlyphs = [][]string{
+	{"     _ ", "  __| |", " / _` |", " \\__,_|"},   // d
+	{"      ", "  ___ ", " / _ \\", " \\___/"},      // e
+	{"       ", "__  __ ", "\\ \\/ / ", " \\__/  "}, // v
+	{"       ", "  ___  ", " / __| ", " \\___| "},   // c
+	{"  ___ ", " / _ \\", "| (_) |", " \\___/"},     // o
+	{"     _ ", "  __| |", " / _` |", " \\__,_|"},   // d
+	{"      ", "  ___ ", " / _ \\", " \\___/"},      // e
+}
+
+// logoLines 是拼接完成的 logo 文本行,包初始化时由字形拼装一次。
+var logoLines = joinGlyphs(logoGlyphs)
+
+// joinGlyphs 把等高字形横向拼接成完整 logo 文本行;行尾留白裁掉,不影响终端显示。
+func joinGlyphs(glyphs [][]string) []string {
+	lines := make([]string, len(glyphs[0]))
+	for _, g := range glyphs {
+		for i := range lines {
+			lines[i] += g[i]
+		}
+	}
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " ")
+	}
+	return lines
+}
+
+// logoWidth 是 logo 的显示宽度(取各行裁尾后的最长行宽),终端宽度小于该值时降级为单行纯文本。
+var logoWidth = func() int {
+	w := 0
+	for _, line := range logoLines {
+		if len(line) > w {
+			w = len(line)
+		}
+	}
+	return w
+}()
+
+// hintLine 定格帧提示行文案(PRD 固定:查看配置与中断回合)。
+const hintLine = "/config 查看配置 · Ctrl+C 中断回合"
+
+// RenderFrame 渲染定格帧文本(经 lipgloss 默认渲染器,绑定 stdout):
+// width 为终端宽度(0 视为未知,按窄终端处理)。宽度足够时输出 logo + 版本行 +
+// 状态行 + 提示行;过窄时 logo 降级为单行纯文本,其余状态行照常(PRD:窄终端降级)。
+// 以 \n 结尾——bubbletea 退出只擦除光标所在一行,尾随空行保证定格帧完整保留在提示符上方。
+func RenderFrame(d Data, width int) string {
+	return renderFrame(d, width, lipgloss.DefaultRenderer())
+}
+
+// renderFrame 是定格帧的实际渲染:样式经传入渲染器生成,色彩能力由渲染器按其绑定
+// 终端自动降级(truecolor→256→16→单色),本包不做手工环境变量判断。
+func renderFrame(d Data, width int, r *lipgloss.Renderer) string {
+	var b strings.Builder
+	if width < logoWidth {
+		// 窄终端:帧头降级为单行纯文本(无样式),状态行照常。
+		b.WriteString("devcode v" + d.Version + "\n")
+	} else {
+		for i, line := range logoLines {
+			b.WriteString(gradientStyle(r, i).Render(line) + "\n")
+		}
+		b.WriteString(r.NewStyle().Bold(true).Render("devcode v"+d.Version) + "\n")
+	}
+	b.WriteString(frameStatus(d))
+	b.WriteString(r.NewStyle().Faint(true).Render(hintLine) + "\n")
+	return b.String()
+}
+
+// gradientStyle 生成 logo 第 i 行的 cyan→magenta 渐变前景色(按行线性插值,
+// 首行 #00FFFF、末行 #FF00FF)。
+func gradientStyle(r *lipgloss.Renderer, i int) lipgloss.Style {
+	t := float64(i) / float64(len(logoLines)-1)
+	return r.NewStyle().Foreground(lipgloss.Color(fmt.Sprintf("#%02X%02XFF",
+		uint8(math.Round(255*t)), uint8(math.Round(255*(1-t))))))
+}
+
+// frameStatus 拼装状态行:provider/model/mode 固定,config/session/警告/首跑提示可选。
+func frameStatus(d Data) string {
+	var b strings.Builder
+	b.WriteString("provider: " + d.Provider + "\n")
+	b.WriteString("model:    " + d.Model + "\n")
+	b.WriteString("mode:     " + d.Mode + "\n")
+	if d.Config != "" {
+		b.WriteString("config:   " + d.Config + "\n")
+	}
+	if d.Session != "" {
+		b.WriteString("session:  " + d.Session + "\n")
+	}
+	if d.Warning != "" {
+		b.WriteString("⚠ " + d.Warning + "\n")
+	}
+	if d.FirstRun != "" {
+		b.WriteString(d.FirstRun + "\n")
+	}
+	return b.String()
+}
