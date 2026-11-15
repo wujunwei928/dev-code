@@ -127,6 +127,7 @@ func main() {
 		Agent:   ag,
 		Session: sess,
 		Gate:    gate,
+		Eff:     &eff, // 生效配置与来源标记,供 /config 展示
 		In:      stdin,
 		Out:     os.Stdout,
 	})

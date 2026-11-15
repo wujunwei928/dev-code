@@ -1,6 +1,6 @@
 // Package repl 实现终端交互层:读取用户输入、驱动 agent 完成一个回合、流式渲染输出,
-// 并处理斜杠命令(/mode 切换权限、/compact 压缩上下文、/exit 退出)。每个回合运行在独立的 turnCtx 中,
-// 可被 SIGINT 中断并回到提示符。后续可在此层套 TUI,不动 agent 核心。
+// 并处理斜杠命令(/mode 切换权限、/config 查看生效配置、/compact 压缩上下文、/exit 退出)。
+// 每个回合运行在独立的 turnCtx 中,可被 SIGINT 中断并回到提示符。后续可在此层套 TUI,不动 agent 核心。
 package repl
 
 import (
@@ -10,10 +10,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/wujunwei928/dev-code/internal/agent"
+	"github.com/wujunwei928/dev-code/internal/config"
 	"github.com/wujunwei928/dev-code/internal/llm"
 	"github.com/wujunwei928/dev-code/internal/permission"
 	"github.com/wujunwei928/dev-code/internal/session"
@@ -24,6 +26,7 @@ type REPL struct {
 	agent   *agent.Agent
 	session *session.Session
 	gate    *permission.Gate
+	eff     *config.Effective
 	in      *Input
 	out     io.Writer
 	prompt  string
@@ -36,10 +39,11 @@ type REPL struct {
 type Config struct {
 	Agent   *agent.Agent // agent loop(持有 model + tools + system)
 	Session *session.Session
-	Gate    *permission.Gate // 用于 /mode 切换;可为 nil
-	In      *Input           // 与权限确认共享的输入
-	Out     io.Writer        // 输出流
-	Prompt  string           // 提示符,留空用 "> "
+	Gate    *permission.Gate  // 用于 /mode 切换;可为 nil
+	Eff     *config.Effective // 生效配置与来源标记,供 /config 展示;可为 nil
+	In      *Input            // 与权限确认共享的输入
+	Out     io.Writer         // 输出流
+	Prompt  string            // 提示符,留空用 "> "
 }
 
 // New 构造 REPL。
@@ -47,7 +51,7 @@ func New(cfg Config) *REPL {
 	if cfg.Prompt == "" {
 		cfg.Prompt = "> "
 	}
-	return &REPL{agent: cfg.Agent, session: cfg.Session, gate: cfg.Gate, in: cfg.In, out: cfg.Out, prompt: cfg.Prompt}
+	return &REPL{agent: cfg.Agent, session: cfg.Session, gate: cfg.Gate, eff: cfg.Eff, in: cfg.In, out: cfg.Out, prompt: cfg.Prompt}
 }
 
 // Run 运行 REPL 主循环。
@@ -127,8 +131,10 @@ func (r *REPL) handleSlashCommand(line string) bool {
 	switch parts[0] {
 	case "/mode":
 		r.handleMode(parts)
+	case "/config":
+		r.handleConfig()
 	default:
-		fmt.Fprintf(r.out, "未知命令 %q(可用: /mode, /compact, /exit)\n", parts[0])
+		fmt.Fprintf(r.out, "未知命令 %q(可用: /mode, /config, /compact, /exit)\n", parts[0])
 	}
 	return true
 }
@@ -150,6 +156,106 @@ func (r *REPL) handleMode(parts []string) {
 	default:
 		fmt.Fprintf(r.out, "未知模式 %q,可用: trust | ask\n", parts[1])
 	}
+}
+
+// handleConfig 处理 /config:输出「字段 | 生效值 | 来源」三列表格,只呈现生效态——
+// 被覆盖的落选值不在生效配置里,自然不会出现在表格中。
+func (r *REPL) handleConfig() {
+	if r.eff == nil {
+		fmt.Fprintln(r.out, "未注入生效配置")
+		return
+	}
+	headers := [3]string{"字段", "生效值", "来源"}
+	fmt.Fprint(r.out, renderTable(headers, r.configRows()))
+}
+
+// configRows 汇总 /config 表格的行:7 个可配置键 + workdir,
+// 值取生效配置(空字段显示 (未设置)),来源取来源标记;api_key 遮盖后再展示。
+func (r *REPL) configRows() [][3]string {
+	cfg, src := r.eff.Config, r.eff.Sources
+	source := func(key string) string { return string(src[key]) }
+	display := func(key, val string) string {
+		if val == "" {
+			return "(未设置)"
+		}
+		if key == config.KeyAPIKey {
+			return maskSecret(val)
+		}
+		return val
+	}
+	row := func(key, val string) [3]string { return [3]string{key, display(key, val), source(key)} }
+	return [][3]string{
+		row(config.KeyAPIKey, cfg.APIKey),
+		row(config.KeyBaseURL, cfg.BaseURL),
+		row(config.KeyModel, cfg.Model),
+		row(config.KeyMaxTokens, strconv.FormatInt(cfg.MaxTokens, 10)),
+		row(config.KeyFallback, cfg.FallbackModel),
+		row(config.KeyPermission, cfg.PermissionMode),
+		row(config.KeyContextMax, strconv.Itoa(cfg.ContextMaxBytes)),
+		row(config.KeyWorkdir, cfg.Workdir),
+	}
+}
+
+// renderTable 把表头与行渲染为按显示宽度对齐的三列表格(单元格间留两个空格)。
+func renderTable(headers [3]string, rows [][3]string) string {
+	widths := [3]int{}
+	for i, h := range headers {
+		widths[i] = displayWidth(h)
+	}
+	for _, row := range rows {
+		for i, cell := range row {
+			if w := displayWidth(cell); w > widths[i] {
+				widths[i] = w
+			}
+		}
+	}
+	writeRow := func(cells [3]string) string {
+		line := ""
+		for i, c := range cells {
+			line += c + strings.Repeat(" ", widths[i]-displayWidth(c)+2)
+		}
+		return strings.TrimRight(line, " ") + "\n"
+	}
+	table := writeRow(headers)
+	for _, row := range rows {
+		table += writeRow(row)
+	}
+	return table
+}
+
+// maskSecret 遮盖密钥:只保留末 4 位,过短(不超过 4 位)则全遮,避免泄露。
+func maskSecret(key string) string {
+	runes := []rune(key)
+	if len(runes) <= 4 {
+		return "****"
+	}
+	return "****" + string(runes[len(runes)-4:])
+}
+
+// runeWidth 返回单个字符的终端显示宽度:常用 CJK 全宽字符按 2 列,其余按 1 列。
+func runeWidth(r rune) int {
+	switch {
+	case r >= 0x1100 && r <= 0x115F, // Hangul Jamo
+		r >= 0x2E80 && r <= 0xA4CF,   // CJK 部首、汉字、假名等
+		r >= 0xAC00 && r <= 0xD7A3,   // Hangul 音节
+		r >= 0xF900 && r <= 0xFAFF,   // CJK 兼容表意文字
+		r >= 0xFE30 && r <= 0xFE4F,   // CJK 兼容形式
+		r >= 0xFF00 && r <= 0xFF60,   // 全角形式
+		r >= 0xFFE0 && r <= 0xFFE6,   // 全角符号
+		r >= 0x20000 && r <= 0x3FFFD: // CJK 扩展
+		return 2
+	default:
+		return 1
+	}
+}
+
+// displayWidth 估算字符串的终端显示宽度,供表格按视觉对齐。
+func displayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += runeWidth(r)
+	}
+	return w
 }
 
 // handleTurn 在独立 turnCtx 中驱动 agent;turnCtx 可被 InterruptCurrentTurn 取消。
