@@ -25,7 +25,26 @@ export DEV_CODE_API_KEY=你的密钥
 ./devcode
 ```
 
-启动后显示当前 Provider、模型、权限模式、配置文件加载情况与会话 id，`>` 提示符等待输入；直接输入自然语言任务即可，agent 会自主调用工具并流式输出。`devcode -c` 恢复最近一次会话，`devcode -r <id>` 恢复指定会话。密钥也可以写进全局配置文件、免去每次 export（见下文「配置文件」）；首次启动会自动生成全注释配置模板。
+版本号与提交哈希默认 `dev`/`none`，正式构建经 ldflags 注入：
+
+```bash
+go build -ldflags "-X main.Version=0.1.0 -X main.Commit=$(git rev-parse --short HEAD)" -o devcode ./cmd/devcode
+```
+
+`devcode version` 输出版本三要素（如 `devcode v0.1.0 (abc1234, go1.24.10)`），不播欢迎画面、不进 REPL。
+
+终端（stdout 与 stdin 皆为 TTY）下启动播放欢迎画面：logo 以 cyan→magenta 渐变逐行浮现，状态行（Provider、模型、权限模式、配置文件加载情况、会话）错落出现；动画结束定格帧保留在提示符上方、不清屏，播放中按任意键立即跳到定格帧，总时长有约 2.5 秒硬上限；会话恢复（`-c`/`-r`）与动画并行，恢复较慢时会话行位置先显示加载提示、完成后自动填充。`--no-logo` 显式跳过动画，直接打纯文本横幅；输出被管道或重定向（非 TTY）时同样降级为该纯文本横幅，不含 ANSI 转义、日志不出现乱码。
+
+`>` 提示符等待输入；直接输入自然语言任务即可，agent 会自主调用工具并流式输出。`devcode -c` 恢复最近一次会话，`devcode -r <id>` 恢复指定会话。密钥也可以写进全局配置文件、免去每次 export（见下文「配置文件」）；首次启动会自动生成全注释配置模板。
+
+### 真终端手动验收清单
+
+自动化测试不覆盖真终端观感，发版前在真实终端逐项确认：
+
+- **Windows Terminal**：欢迎动画播放正常，logo 渐变呈色
+- **Git Bash**：动画与颜色正常
+- **管道降级**：`devcode | cat` 输出纯文本横幅、无 ANSI 乱码，REPL 仍可交互
+- **窄窗口降级**：窗口宽度放不下 logo 时静态显示单行 `devcode v<版本>` 与状态行，不播动画
 
 ## 配置文件
 

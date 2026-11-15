@@ -105,3 +105,9 @@ _Avoid_: settings、rc 文件
 **Effective Config（生效配置）**：
 按「环境变量 > 项目配置 > 全局配置 > 内置默认值」合并出的单份运行配置，每个字段（含 workdir）携带来源标记，由 `/config` 命令与启动横幅消费。
 _Avoid_: settings、合并配置
+
+## 终端界面
+
+**Welcome Splash（欢迎画面）**：
+启动时播放、结束后定格在 REPL 提示符上方的欢迎画面：logo 以渐变逐行浮现，任意键可跳过、总时长有硬上限，定格不清屏；非 TTY（管道/重定向/CI）或显式 `--no-logo` 时降级为纯文本横幅、不播动画。
+_Avoid_: 启动页、开机动画、横幅（横幅专指 Welcome Splash 的纯文本降级形态）
