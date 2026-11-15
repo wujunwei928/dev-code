@@ -93,3 +93,15 @@ _Avoid_: 拉黑、封禁、黑名单
 **Path Boundary（路径边界）**：
 文件类 Tool 的读写分级约束：写操作（Write/Edit）越出工作目录即 Hard Deny；读操作（Read/Grep）越界视为危险，在 ask 模式下需确认。
 _Avoid_: 沙箱、目录限制
+
+**Global Config（全局配置）**：
+用户主目录下的 TOML 配置文件（`~/.devcode/config.toml`），存放跨项目共享的个人偏好，允许写入 api_key；首次启动缺席时自动生成全注释模板。
+_Avoid_: settings、rc 文件
+
+**Project Config（项目配置）**：
+工作目录下的 TOML 配置文件（`<workdir>/.devcode/config.toml`），随仓库入库供团队共享；禁止出现 api_key（防密钥入库），只在启动目录一层发现、不向上遍历。
+_Avoid_: settings、rc 文件
+
+**Effective Config（生效配置）**：
+按「环境变量 > 项目配置 > 全局配置 > 内置默认值」合并出的单份运行配置，每个字段（含 workdir）携带来源标记，由 `/config` 命令与启动横幅消费。
+_Avoid_: settings、合并配置
