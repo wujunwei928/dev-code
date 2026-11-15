@@ -119,6 +119,26 @@ func TestWorkdirFromEnv(t *testing.T) {
 	}
 }
 
+// 行为:横幅 config 行纯函数三态——两个文件都在显示「全局 + 项目」,仅其一显示单侧,
+// 都不存在返回空串(不追加该行);语义是「文件已进入加载链」,逐项来源以 /config 为准。
+func TestConfigBannerLine(t *testing.T) {
+	cases := []struct {
+		name          string
+		global, proj bool
+		want          string
+	}{
+		{"全局+项目", true, true, "          | config:  全局 + 项目"},
+		{"仅全局", true, false, "          | config:  全局"},
+		{"仅项目", false, true, "          | config:  项目"},
+		{"都没有", false, false, ""},
+	}
+	for _, tc := range cases {
+		if got := configBannerLine(tc.global, tc.proj); got != tc.want {
+			t.Errorf("%s: 期望 %q,实际 %q", tc.name, tc.want, got)
+		}
+	}
+}
+
 // 行为:会话文件创建失败不退出——降级为内存会话并继续可用。
 func TestOpenSessionDegradesWhenCreateFails(t *testing.T) {
 	// workdir 指向普通文件,sessions 目录无法创建。
