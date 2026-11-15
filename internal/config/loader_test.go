@@ -233,20 +233,20 @@ func TestLoad_ProjectExplicitEmptyFallbackModel(t *testing.T) {
 	}
 }
 
-// 行为:项目层显式写 api_key = "" 按空值处理(显式清空,覆盖全局非空值),不触发防密钥入库硬错误。
-func TestLoad_ProjectExplicitEmptyAPIKey(t *testing.T) {
+// 行为:项目配置中出现 api_key 即硬错误,含显式空串——对齐 PRD 决策表与 ADR-0005
+// 的「出现即错」,不提供「空串 = 显式清空」的旁路,密钥语义只属于全局层与环境变量。
+func TestLoad_ProjectExplicitEmptyAPIKeyHardError(t *testing.T) {
 	clearEnv(t)
 	global := writeTemp(t, "config.toml", "api_key = \"sk-global\"\n")
 	project := writeTemp(t, "project.toml", "api_key = \"\"\n")
-	eff, err := Load(global, project)
-	if err != nil {
-		t.Fatalf("api_key = \"\" 应按空值处理不报错,却返回错误: %v", err)
+	_, err := Load(global, project)
+	if err == nil {
+		t.Fatal("项目配置出现 api_key = \"\" 也应硬错误")
 	}
-	if eff.Config.APIKey != "" {
-		t.Errorf("项目层空串应显式清空 api_key,期望空,实际 %q", eff.Config.APIKey)
-	}
-	if got := eff.Sources[KeyAPIKey]; got != SourceProject {
-		t.Errorf("Sources[api_key] 期望 项目,实际 %q", got)
+	for _, want := range []string{"配置文件错误", project, "api_key", "防密钥入库"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("错误文案应含 %q,实际: %v", want, err)
+		}
 	}
 }
 

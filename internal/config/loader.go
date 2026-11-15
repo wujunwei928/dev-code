@@ -69,8 +69,9 @@ func Load(globalPath, projectPath string) (Effective, error) {
 		if absent {
 			continue // 文件不存在:静默跳过该层
 		}
-		if layer.src == SourceProject && present[KeyAPIKey] && fc.APIKey != "" {
-			// 项目配置防密钥入库:api_key 只允许写进全局配置(本机个人文件)或环境变量。
+		if layer.src == SourceProject && present[KeyAPIKey] {
+			// 项目配置防密钥入库:api_key 只允许写进全局配置(本机个人文件)或环境变量;
+			// 出现即错,含显式空串——不提供「空串=清空」的旁路,密钥语义只属于全局层与环境变量。
 			return Effective{}, fmt.Errorf(
 				"配置文件错误 %s: 项目配置不允许设置 api_key(防密钥入库);请改用全局配置文件或环境变量 DEV_CODE_API_KEY(或 ANTHROPIC_API_KEY)",
 				layer.path)
