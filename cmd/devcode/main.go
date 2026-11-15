@@ -33,11 +33,14 @@ func main() {
 		resumeID        = flag.String("r", "", "恢复指定 id 的会话(id 见启动横幅)")
 	)
 	flag.Parse()
-	// 配置加载:全局 TOML(~/.devcode/config.toml)与环境变量合并;文件严格校验,出错即退出。
-	cfgPath := globalConfigPath()
-	eff, err := config.Load(cfgPath)
+	// 配置加载:全局 TOML(~/.devcode/config.toml)、项目 TOML(<workdir>/.devcode/config.toml,
+	// 跟随 DEV_CODE_WORKDIR 解析出的工作目录)与环境变量合并;文件严格校验,出错即退出。
+	globalPath := globalConfigPath()
+	projectPath := projectConfigPath(workdirFromEnv())
+	eff, err := config.Load(globalPath, projectPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "✗ 配置文件错误 %s: %v\n", cfgPath, err)
+		// 错误文案自带出错文件的路径与原因(config 包提供)。
+		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
 		os.Exit(1)
 	}
 	cfg := eff.Config
@@ -141,6 +144,21 @@ func globalConfigPath() string {
 		return ""
 	}
 	return filepath.Join(home, ".devcode", "config.toml")
+}
+
+// workdirFromEnv 解析工作目录:DEV_CODE_WORKDIR 优先,否则当前目录 "."
+// (与 config 包的 workdir 语义一致,项目配置的发现位置跟随它)。
+func workdirFromEnv() string {
+	if wd := os.Getenv("DEV_CODE_WORKDIR"); wd != "" {
+		return wd
+	}
+	return "."
+}
+
+// projectConfigPath 返回项目配置文件路径 <workdir>/.devcode/config.toml;
+// 只查该目录一层,不向上遍历目录树,找不到就当没有。
+func projectConfigPath(workdir string) string {
+	return filepath.Join(workdir, ".devcode", "config.toml")
 }
 
 // openSession 按旗标解析会话:默认新建;-c 恢复最近;-r 恢复指定 id;失败时退出。

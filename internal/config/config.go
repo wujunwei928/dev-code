@@ -1,6 +1,6 @@
 // Package config 提供 dev-code 运行配置。
 //
-// Load 按「环境变量 > 全局配置文件 > 内置默认值」合并出生效配置并携带来源标记;
+// Load 按「环境变量 > 项目配置文件 > 全局配置文件 > 内置默认值」合并出生效配置并携带来源标记;
 // 环境变量层为 DEV_CODE_*(优先)兜底 ANTHROPIC_*(兼容既有 Claude 兼容工具
 // 的环境变量约定),内置默认值指向 GLM 智谱 BigModel 的 Claude 兼容端点。
 package config
@@ -41,7 +41,7 @@ type Config struct {
 // DEV_CODE_PERMISSION > 默认 trust；DEV_CODE_CONTEXT_MAX_BYTES > 默认 100000 字节;
 // DEV_CODE_FALLBACK_MODEL(无默认,空=禁用备用模型切换)。
 //
-// 本函数是 Load 的环境变量层;启动入口应使用 Load 以纳入全局配置文件并获得来源标记。
+// 本函数是 Load 的环境变量层;启动入口应使用 Load 以纳入两层配置文件并获得来源标记。
 func FromEnv() Config {
 	return fromEnvLayer().Config
 }

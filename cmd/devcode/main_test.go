@@ -96,6 +96,29 @@ func TestWorkdirWarning(t *testing.T) {
 	}
 }
 
+// 行为:项目配置路径 = 解析后工作目录下的 .devcode/config.toml,只查该目录一层,不向上遍历目录树。
+func TestProjectConfigPath(t *testing.T) {
+	if got := projectConfigPath("."); filepath.ToSlash(got) != ".devcode/config.toml" {
+		t.Fatalf("当前目录: 期望 .devcode/config.toml,实际 %q", got)
+	}
+	got := projectConfigPath(filepath.Join("D:", "repos", "demo"))
+	if want := filepath.Join("D:", "repos", "demo", ".devcode", "config.toml"); got != want {
+		t.Fatalf("指定目录: 期望 %q,实际 %q", want, got)
+	}
+}
+
+// 行为:workdir 解析跟随 DEV_CODE_WORKDIR,未设置时回落当前目录(.)。
+func TestWorkdirFromEnv(t *testing.T) {
+	t.Setenv("DEV_CODE_WORKDIR", filepath.Join("D:", "repos", "demo"))
+	if got := workdirFromEnv(); got != filepath.Join("D:", "repos", "demo") {
+		t.Fatalf("应读取 DEV_CODE_WORKDIR,实际 %q", got)
+	}
+	t.Setenv("DEV_CODE_WORKDIR", "")
+	if got := workdirFromEnv(); got != "." {
+		t.Fatalf("未设置应回落当前目录,实际 %q", got)
+	}
+}
+
 // 行为:会话文件创建失败不退出——降级为内存会话并继续可用。
 func TestOpenSessionDegradesWhenCreateFails(t *testing.T) {
 	// workdir 指向普通文件,sessions 目录无法创建。
