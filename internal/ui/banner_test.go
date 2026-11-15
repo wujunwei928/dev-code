@@ -43,3 +43,25 @@ func TestPlainBannerOmitsEmptyLines(t *testing.T) {
 		t.Fatalf("缺省可选项应只有三行:\n期望 %q\n实际 %q", want, got)
 	}
 }
+
+// 行为:FirstRun 非空时横幅追加首跑提示行,措辞与动画帧一致(PRD 用户故事 16:
+// 引导行为不因动画丢失——管道/重定向等非 TTY 路径同样出现),缩进与其余行对齐。
+func TestPlainBannerFirstRunHint(t *testing.T) {
+	d := Data{
+		Provider: "p",
+		Model:    "m",
+		Mode:     "ask",
+		FirstRun: "首次运行:已生成全局配置模板 ~/.devcode/config.toml",
+	}
+	want := strings.Join([]string{
+		"dev-code | provider: p",
+		"          | model:    m",
+		"          | mode:     ask",
+		"          首次运行:已生成全局配置模板 ~/.devcode/config.toml",
+		"",
+	}, "\n")
+	got := PlainBanner(d)
+	if got != want {
+		t.Fatalf("首跑提示应出现在纯文本横幅:\n期望 %q\n实际 %q", want, got)
+	}
+}

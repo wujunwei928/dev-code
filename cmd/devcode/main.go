@@ -41,7 +41,7 @@ var (
 type runOptions struct {
 	continueLatest bool   // -c:恢复最近一次会话
 	resumeID       string // -r:恢复指定 id 的会话
-	noLogo         bool   // --no-logo:跳过欢迎动画(本期仅解析,不消费)
+	noLogo         bool   // --no-logo:跳过欢迎动画,经 ui.UseSplash 消费后走纯文本横幅路径
 }
 
 // rootDeps 汇集根命令工厂的外部依赖:CLI 层输出与默认路径的 REPL 启动函数。
@@ -167,10 +167,7 @@ func startREPL(opts runOptions) error {
 			r.sess, r.store, r.resumed, r.err = openSession(cfg, opts.resumeID, opts.continueLatest)
 			line := ui.RestoreInfo{}
 			if r.err == nil {
-				line.Session = sessionLine(r.resumed, r.store, r.sess)
-				if r.resumed {
-					line.Warning = workdirWarning(cfg.Workdir, r.store.Meta().Workdir)
-				}
+				line = restoreInfo(r.resumed, r.store, r.sess, cfg.Workdir)
 			}
 			lineCh <- line
 			resultCh <- r
@@ -186,7 +183,7 @@ func startREPL(opts runOptions) error {
 			defer r.store.Close()
 		}
 		sess, store, resumed = r.sess, r.store, r.resumed
-		fillRestoreData(&data, resumed, store, sess, cfg.Workdir)
+		fillRestoreData(&data, restoreInfo(resumed, store, sess, cfg.Workdir))
 		if splashErr != nil {
 			// 画面异常不阻断 REPL:告警后回退纯文本横幅(同首次引导的降级惯例)。
 			fmt.Fprintf(os.Stderr, "⚠ 欢迎画面异常,已回退纯文本横幅: %v\n", splashErr)
@@ -203,7 +200,7 @@ func startREPL(opts runOptions) error {
 		if store != nil {
 			defer store.Close()
 		}
-		fillRestoreData(&data, resumed, store, sess, cfg.Workdir)
+		fillRestoreData(&data, restoreInfo(resumed, store, sess, cfg.Workdir))
 		fmt.Fprint(os.Stdout, ui.PlainBanner(data))
 	}
 
@@ -319,13 +316,22 @@ type splashRestore struct {
 	err     error
 }
 
-// fillRestoreData 把会话恢复结果填进欢迎画面信息(会话行与工作目录不一致警告):
-// 纯文本横幅路径在同步恢复后填充,动画路径在并行恢复完成后填充(会话行异步出现)。
-func fillRestoreData(data *ui.Data, resumed bool, store *session.Store, sess *session.Session, workdir string) {
-	data.Session = sessionLine(resumed, store, sess)
+// restoreInfo 把会话恢复结果装配成画面文案(会话行与工作目录不一致警告):
+// 「恢复结果 → 会话行/警告」的统一单点——动画路径在并行恢复 goroutine 中装配并经
+// 管道异步送达画面,纯文本路径在同步恢复后装配,两处共用。
+func restoreInfo(resumed bool, store *session.Store, sess *session.Session, workdir string) ui.RestoreInfo {
+	info := ui.RestoreInfo{Session: sessionLine(resumed, store, sess)}
 	if resumed {
-		data.Warning = workdirWarning(workdir, store.Meta().Workdir)
+		info.Warning = workdirWarning(workdir, store.Meta().Workdir)
 	}
+	return info
+}
+
+// fillRestoreData 把恢复结果文案填进欢迎画面信息;info 经 restoreInfo 装配。
+// 纯文本横幅路径在同步恢复后填充,动画路径在并行恢复完成后填充(会话行异步出现)。
+func fillRestoreData(data *ui.Data, info ui.RestoreInfo) {
+	data.Session = info.Session
+	data.Warning = info.Warning
 }
 
 // resolveResumePath 决定要恢复的会话文件路径;空路径表示新建会话。

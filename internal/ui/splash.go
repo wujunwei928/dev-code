@@ -88,33 +88,31 @@ func renderFrame(d Data, width int, r *lipgloss.Renderer) string {
 // 窄终端降级为单行纯文本)+ 状态行 + 提示行。reveal 动画按该行序逐行浮现;
 // pendingSessionLine 非空时占据会话行位置(恢复进行中的 spinner 行)。
 func frameLines(d Data, width int, r *lipgloss.Renderer, pendingSessionLine string) []string {
-	var lines []string
-	if width < logoWidth {
-		// 窄终端:帧头降级为单行纯文本(无样式),状态行照常。
-		lines = append(lines, "devcode v"+d.Version)
-	} else {
-		for i, line := range logoLines {
-			lines = append(lines, gradientStyle(r, i).Render(line))
-		}
-		lines = append(lines, r.NewStyle().Bold(true).Render("devcode v"+d.Version))
-	}
+	lines := frameHeadLines(d, width, r)
 	lines = append(lines, statusLines(d, pendingSessionLine)...)
 	lines = append(lines, r.NewStyle().Faint(true).Render(hintLine))
 	return lines
+}
+
+// frameHeadLines 组成帧头的逐行文本:logo 渐变 + 版本行,窄终端降级为单行纯文本。
+// 帧头行序的单点定义——frameLines 与 sessionSlotIndex 共用,行序调整时下标自动跟随。
+func frameHeadLines(d Data, width int, r *lipgloss.Renderer) []string {
+	if width < logoWidth {
+		// 窄终端:帧头降级为单行纯文本(无样式),状态行照常。
+		return []string{"devcode v" + d.Version}
+	}
+	lines := make([]string, 0, len(logoLines)+1)
+	for i, line := range logoLines {
+		lines = append(lines, gradientStyle(r, i).Render(line))
+	}
+	return append(lines, r.NewStyle().Bold(true).Render("devcode v"+d.Version))
 }
 
 // statusLines 拼装状态行(无样式):provider/model/mode 固定,config/session/警告/
 // 首跑提示可选。session 有值时输出会话行,否则 pendingSessionLine 非空时以其占位
 // (并行恢复未完成时浮现的 spinner 行);两者都空则该位置不出现行。
 func statusLines(d Data, pendingSessionLine string) []string {
-	lines := []string{
-		"provider: " + d.Provider,
-		"model:    " + d.Model,
-		"mode:     " + d.Mode,
-	}
-	if d.Config != "" {
-		lines = append(lines, "config:   "+d.Config)
-	}
+	lines := statusPrefixLines(d)
 	switch {
 	case d.Session != "":
 		lines = append(lines, "session:  "+d.Session)
@@ -130,6 +128,21 @@ func statusLines(d Data, pendingSessionLine string) []string {
 	return lines
 }
 
+// statusPrefixLines 是会话行之前的状态行:provider/model/mode 固定三行 + config 行
+// (存在时)。行序的单点定义——statusLines 与 sessionSlotIndex 共用,
+// sessionSlotIndex 以其长度派生会话行下标,行序调整时下标自动跟随。
+func statusPrefixLines(d Data) []string {
+	lines := []string{
+		"provider: " + d.Provider,
+		"model:    " + d.Model,
+		"mode:     " + d.Mode,
+	}
+	if d.Config != "" {
+		lines = append(lines, "config:   "+d.Config)
+	}
+	return lines
+}
+
 // gradientStyle 生成 logo 第 i 行的 cyan→magenta 渐变前景色(按行线性插值,
 // 首行 #00FFFF、末行 #FF00FF)。
 func gradientStyle(r *lipgloss.Renderer, i int) lipgloss.Style {
@@ -138,17 +151,11 @@ func gradientStyle(r *lipgloss.Renderer, i int) lipgloss.Style {
 		uint8(math.Round(255*t)), uint8(math.Round(255*(1-t))))))
 }
 
-// sessionSlotIndex 返回会话行(及恢复中的 spinner 行)在画面行列表中的下标:
-// 帧头行数 + provider/model/mode 固定三行 + config 行(存在时)。动画在会话行
-// 异步出现时用它判定是否需要推进 reveal 前沿。
+// sessionSlotIndex 返回会话行(及恢复中的 spinner 行)在画面行列表中的下标。
+// 下标由行序派生:帧头行数(frameHeadLines)+ 会话行之前的状态行数(statusPrefixLines),
+// 与 frameLines/statusLines 共用同一份行序定义,行序调整时下标自动跟随、不再平行漂移。
+// 动画在会话行异步出现时用它判定是否需要推进 reveal 前沿。
 func sessionSlotIndex(d Data, width int) int {
-	head := 1 // 窄终端单行帧头
-	if width >= logoWidth {
-		head = len(logoLines) + 1
-	}
-	idx := head + 3
-	if d.Config != "" {
-		idx++
-	}
-	return idx
+	return len(frameHeadLines(d, width, lipgloss.DefaultRenderer())) +
+		len(statusPrefixLines(d))
 }
