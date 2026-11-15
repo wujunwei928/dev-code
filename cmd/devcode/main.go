@@ -37,6 +37,11 @@ func main() {
 	// 跟随 DEV_CODE_WORKDIR 解析出的工作目录)与环境变量合并;文件严格校验,出错即退出。
 	globalPath := globalConfigPath()
 	projectPath := projectConfigPath(workdirFromEnv())
+	// 首次引导(B2):全局配置文件缺席时写入全注释模板;项目配置不自动生成(入库是用户显式意愿)。
+	// 生成失败不致命:打一行 ⚠ 后照常启动(对齐会话持久化的降级惯例)。
+	if err := config.EnsureTemplate(globalPath); err != nil {
+		fmt.Fprintf(os.Stderr, "⚠ 全局配置模板生成失败,已跳过引导: %v\n", err)
+	}
 	eff, err := config.Load(globalPath, projectPath)
 	if err != nil {
 		// 错误文案自带出错文件的路径与原因(config 包提供)。
@@ -45,9 +50,12 @@ func main() {
 	}
 	cfg := eff.Config
 
-	// 查看当前生效的 Provider、模型与权限模式。
+	// 查看当前生效的 Provider、模型与权限模式;配置文件至少一个存在时追加 config 行。
 	fmt.Printf("dev-code | provider: %s\n          | model:    %s\n          | mode:     %s\n",
 		cfg.BaseURL, cfg.Model, cfg.PermissionMode)
+	if line := configBannerLine(fileExists(globalPath), fileExists(projectPath)); line != "" {
+		fmt.Println(line)
+	}
 	if cfg.APIKey == "" {
 		fmt.Fprintln(os.Stderr, "✗ 未设置 API key,请设置环境变量 DEV_CODE_API_KEY(或 ANTHROPIC_API_KEY)")
 		os.Exit(1)
@@ -204,6 +212,32 @@ func resolveResumePath(dir, resumeID string, continueLatest bool) (string, error
 		return filepath.Join(dir, id+".jsonl"), nil
 	}
 	return "", nil
+}
+
+// configBannerLine 拼装启动横幅的 config 行:至少一个配置文件存在时报告加载情况
+// (全局 + 项目 / 仅其一);都不存在返回空串,调用方不追加该行。
+// 语义是「文件已进入加载链」——B2 首次引导后全局文件恒存在,横幅恒显示「全局」属预期,
+// 逐项来源以 /config 为准。
+func configBannerLine(global, project bool) string {
+	switch {
+	case global && project:
+		return "          | config:  全局 + 项目"
+	case global:
+		return "          | config:  全局"
+	case project:
+		return "          | config:  项目"
+	default:
+		return ""
+	}
+}
+
+// fileExists 报告路径处的文件是否已存在;空路径(主目录不可知)按不存在处理。
+func fileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // workdirWarning 会话记录的工作目录与当前目录不一致时给出提示;一致返回空串。
